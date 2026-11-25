@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { generateCatalogProductImage } from "./catalogImageCloud";
 import { resetStore, salePaidAmount, salePaymentStatus, useStore } from "./store";
+import * as store from "./store";
 
 vi.mock("./catalogImageCloud", () => ({
   generateCatalogProductImage: vi.fn()
@@ -105,6 +106,53 @@ describe("Regaleria app", () => {
     await user.type(screen.getByLabelText("Motivo de la operacion"), "Conteo de prueba");
     await user.click(screen.getByRole("button", { name: /Registrar operacion de stock/i }));
     expect(screen.getByText(/Conteo de prueba/i)).toBeInTheDocument();
+  });
+
+  it("explains missing and duplicate product codes without mutating inventory or categories", async () => {
+    const { products, movements, categories } = useStore.getState();
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Productos y stock" }));
+    await user.click(screen.getByRole("button", { name: "Nuevo producto" }));
+    await user.type(screen.getByLabelText("Producto"), "Agenda nueva");
+    await user.type(screen.getByLabelText("Precio"), "7200");
+    await user.click(screen.getByRole("button", { name: "Crear producto" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("un SKU único");
+
+    await user.selectOptions(screen.getByLabelText("Categoria"), "__new");
+    await user.type(screen.getByLabelText("Nueva categoria"), "Papeleria");
+    await user.type(screen.getByLabelText("SKU"), products[0].variants[0].sku.toLowerCase());
+    await user.click(screen.getByRole("button", { name: "Crear producto" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("ya está en uso");
+    expect(screen.getByLabelText("Producto")).toHaveValue("Agenda nueva");
+    expect(useStore.getState()).toMatchObject({ products, movements, categories });
+  });
+
+  it("keeps the same product and stock movement while waiting for confirmation and retrying", async () => {
+    let confirm!: (saved: boolean) => void;
+    const flush = vi.spyOn(store, "flushOperationalState")
+      .mockImplementationOnce(() => new Promise((resolve) => { confirm = resolve; }))
+      .mockResolvedValueOnce(true);
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(screen.getByRole("button", { name: "Productos y stock" }));
+      await user.click(screen.getByRole("button", { name: "Nuevo producto" }));
+      await user.type(screen.getByLabelText("Producto"), "Agenda pendiente");
+      await user.type(screen.getByLabelText("SKU"), "AGE-PEND-001");
+      await user.type(screen.getByLabelText("Precio"), "7200{Enter}");
+      expect(await screen.findByText("Confirmando el guardado...")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Reintentar alta" })).toBeDisabled();
+      expect(screen.queryByText(/Producto guardado:/)).not.toBeInTheDocument();
+      const productId = useStore.getState().products.find((product) => product.name === "Agenda pendiente")?.id;
+      expect(productId).toBeTruthy();
+      confirm(false);
+      expect(await screen.findByRole("alert")).toHaveTextContent("pendiente de confirmación");
+      await user.click(screen.getByRole("button", { name: "Reintentar alta" }));
+      expect(await screen.findByText("Producto guardado: Agenda pendiente.")).toBeInTheDocument();
+      expect(useStore.getState().products.filter((product) => product.name === "Agenda pendiente").map((product) => product.id)).toEqual([productId]);
+      expect(useStore.getState().movements.filter((movement) => movement.productId === productId)).toHaveLength(1);
+    } finally { flush.mockRestore(); }
   });
 
   it("groups stock count lines in one operation and preserves an audited void", () => {

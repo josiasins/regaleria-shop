@@ -32,6 +32,19 @@ select pg_temp.assert_error($q$select public.save_operational_state_v2(jsonb_set
 select pg_temp.assert_error($q$select public.save_operational_state_v2(jsonb_set(public.load_operational_state_v2()->'data','{products}',(public.load_operational_state_v2()->'data'->'products') || '[{"id":"duplicate","name":"Duplicate","publishable":false,"variants":[{"id":"duplicate-var","sku":"FIXTURE-1","stock":1,"price":1,"cost":1}]}]'),public.load_operational_state_v2()->>'updated_at',array['duplicate'])$q$,'23505');
 select public.save_operational_state_v2(jsonb_set(public.load_operational_state_v2()->'data','{products,0,variants,0,stock}','9'),public.load_operational_state_v2()->>'updated_at',array['fixture-product']);
 select pg_temp.assert_true(public.load_operational_state_v2()->'data'->'products'->0->'variants'->0->>'stock'='9','atomic stock saved');
+with loaded as (select public.load_operational_state_v2() as state),
+  draft as (select state->>'updated_at' as revision, state->'data' as data from loaded)
+select public.save_operational_state_v2(data || jsonb_build_object(
+  'products', (data->'products') || '[{"id":"new-product","name":"New product","publishable":false,"variants":[{"id":"new-variant","sku":"FIXTURE-NEW","stock":3,"price":10.5,"cost":5}]}]'::jsonb,
+  'movements', (data->'movements') || '[{"id":"new-movement","productId":"new-product","variantId":"new-variant","quantity":3}]'::jsonb
+), revision, array['new-product']) from draft;
+with loaded as (select public.load_operational_state_v2()->'data' as data)
+select pg_temp.assert_true(
+  data->'products' @> '[{"id":"new-product","syncStatus":"sincronizado","variants":[{"id":"new-variant","stock":3}]}]' and
+  data->'movements' @> '[{"id":"new-movement","productId":"new-product","quantity":3,"syncStatus":"sincronizado"}]' and
+  data->'sales' @> '[{"id":"sale-existing"}]' and data->'capitalEntries' @> '[{"id":"capital-existing"}]',
+  'new product and initial movement persist together without removing existing records'
+) from loaded;
 rollback;
 select pg_temp.assert_true((select count(*) from app_private.business_history)=0,'test rollback retained original history');
 select pg_temp.assert_true((select count(*) from public.public_catalog_products)=1,'duplicate product rejected atomically');

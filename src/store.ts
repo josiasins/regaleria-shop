@@ -771,7 +771,12 @@ export const useStore = create<AppState>((set, get) => ({
   },
   setRole: (role) => set({ activeRole: role }),
   addProduct: async (input) => {
-    if (!input.name.trim() || codeAlreadyUsed(get().products, input.variant.sku, input.variant.barcode)) return null;
+    const { activeRole, operationsLoaded, products } = get();
+    const { sku, barcode, price, stock, lowStockAt, cost } = input.variant;
+    if (!canManageSettings(activeRole) || (isCloudOperationsEnabled() && !operationsLoaded)) return null;
+    if (!input.name.trim() || !sku.trim() || !Number.isFinite(price) || price <= 0 ||
+        [stock, lowStockAt, cost].some((value) => !Number.isFinite(value) || value < 0) ||
+        codeAlreadyUsed(products, sku, barcode)) return null;
     const now = new Date().toISOString();
     const product: Product = {
       id: `local_prod_${crypto.randomUUID()}`,

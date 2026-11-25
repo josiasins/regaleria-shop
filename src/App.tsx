@@ -47,6 +47,7 @@ import type { FormEvent, ReactNode } from "react";
 import { analyzePurchaseWithOpenAi } from "./aiClient";
 import { isCloudCatalogEnabled, subscribeToCloudCatalog } from "./catalogCloud";
 import { generateCatalogProductImage } from "./catalogImageCloud";
+import { codeAlreadyUsed } from "./catalogCodes";
 import { uploadProductImage } from "./fileStorage";
 import { generateProductEnrichment } from "./productEnrichmentCloud";
 import { createReceiptPdf, formatMoney } from "./receipt";
@@ -1568,7 +1569,6 @@ function Stock({ onEditProduct }: { onEditProduct: (productId: string) => void }
   const categories = useStore((state) => state.categories);
   const movements = useStore((state) => state.movements);
   const addProduct = useStore((state) => state.addProduct);
-  const addCategory = useStore((state) => state.addCategory);
   const updateVariant = useStore((state) => state.updateVariant);
   const importProducts = useStore((state) => state.importProducts);
   const adjustStockBatch = useStore((state) => state.adjustStockBatch);
@@ -1622,6 +1622,9 @@ function Stock({ onEditProduct }: { onEditProduct: (productId: string) => void }
   const [importText, setImportText] = useState("");
   const [importedCount, setImportedCount] = useState(0);
   const [productSaveStatus, setProductSaveStatus] = useState("");
+  const [isSavingNewProduct, setIsSavingNewProduct] = useState(false);
+  const [pendingProductId, setPendingProductId] = useState<string>();
+  const [createdProductName, setCreatedProductName] = useState("");
   const [newCategoryName, setNewCategoryName] = useState("");
   const [newProductImageStatus, setNewProductImageStatus] = useState("");
   const [isUploadingNewProductImages, setIsUploadingNewProductImages] = useState(false);
@@ -1738,61 +1741,90 @@ function Stock({ onEditProduct }: { onEditProduct: (productId: string) => void }
   });
   const inventoryValuation = inventoryRows.reduce((sum, row) => sum + row.totalCost, 0);
 
-  const submitProduct = async () => {
-    if (!newProduct.name.trim() || !newProduct.sku.trim() || newProduct.price <= 0) return;
+  const confirmProduct = async (product: Product) => {
+    const confirmed = await flushOperationalState();
+    const storedProduct = useStore.getState().products.find((item) => item.id === product.id);
+    if (!confirmed && storedProduct?.syncStatus !== "sincronizado") {
+      setProductSaveStatus(useStore.getState().persistenceMessage || "El alta sigue pendiente de confirmación. Podés reintentar el mismo guardado.");
+      return;
+    }
+    setCreatedProductName(product.name);
+    setPendingProductId(undefined);
+    setProductSaveStatus("");
+    setNewCategoryName("");
+    setNewProductImageStatus("");
+    setNewProduct({
+      name: "", category: "", supplier: "", description: "", publishable: true,
+      imageUrl: "", imageUrls: [], seoTitle: "", seoDescription: "", variantName: "Unico",
+      sku: "", barcode: "", stock: 1, lowStockAt: 3, cost: 0, price: 0
+    });
+    setQuery("");
+    setStockStatusFilter("todos");
+    setStockPage("control");
+  };
+  const submitProduct = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (isSavingNewProduct || isUploadingNewProductImages || !canSeeSupplier) return;
+    if (pendingProductId) {
+      const pendingProduct = useStore.getState().products.find((product) => product.id === pendingProductId);
+      if (!pendingProduct) {
+        setProductSaveStatus("Revisá la carga de datos antes de reintentar el alta.");
+        return;
+      }
+      setIsSavingNewProduct(true);
+      setProductSaveStatus("Confirmando el guardado...");
+      try { await confirmProduct(pendingProduct); }
+      finally { setIsSavingNewProduct(false); }
+      return;
+    }
+    if (!newProduct.name.trim() || !newProduct.sku.trim() || !Number.isFinite(newProduct.price) || newProduct.price <= 0) {
+      setProductSaveStatus("Completá el nombre, un SKU único y un precio mayor a cero.");
+      return;
+    }
+    if ([newProduct.stock, newProduct.lowStockAt, newProduct.cost].some((value) => !Number.isFinite(value) || value < 0)) {
+      setProductSaveStatus("El stock, el mínimo y el costo deben ser números iguales o mayores a cero.");
+      return;
+    }
+    if (codeAlreadyUsed(products, newProduct.sku, newProduct.barcode)) {
+      setProductSaveStatus("El SKU o código de barras ya está en uso. Cambialo para crear el producto.");
+      return;
+    }
     const resolvedCategory = newProduct.category === "__new" ? newCategoryName.trim() : newProduct.category;
     if (newProduct.category === "__new" && !resolvedCategory) {
       setProductSaveStatus("Escribi el nombre de la nueva categoria.");
       return;
     }
-    if (resolvedCategory) addCategory(resolvedCategory);
-    setProductSaveStatus("Guardando en la nube...");
-    const savedProduct = await addProduct({
-      name: newProduct.name,
-      category: resolvedCategory || "Sin categoria",
-      supplier: newProduct.supplier || "Sin proveedor",
-      description: newProduct.description,
-      publishable: newProduct.publishable,
-      imageUrl: newProduct.imageUrl,
-      imageUrls: newProduct.imageUrls,
-      seoTitle: newProduct.seoTitle,
-      seoDescription: newProduct.seoDescription,
-      slug: slugify(newProduct.name),
-      variant: {
-        name: newProduct.variantName || "Unico",
-        sku: newProduct.sku,
-        barcode: newProduct.barcode,
-        stock: newProduct.stock,
-        lowStockAt: newProduct.lowStockAt,
-        cost: newProduct.cost,
-        price: newProduct.price
+    setIsSavingNewProduct(true);
+    setProductSaveStatus("Confirmando el guardado...");
+    try {
+      const product = await addProduct({
+        name: newProduct.name,
+        category: resolvedCategory || "Sin categoria",
+        supplier: newProduct.supplier || "Sin proveedor",
+        description: newProduct.description,
+        publishable: newProduct.publishable,
+        imageUrl: newProduct.imageUrl,
+        imageUrls: newProduct.imageUrls,
+        seoTitle: newProduct.seoTitle,
+        seoDescription: newProduct.seoDescription,
+        slug: slugify(newProduct.name),
+        variant: {
+          name: newProduct.variantName || "Unico",
+          sku: newProduct.sku,
+          barcode: newProduct.barcode,
+          stock: newProduct.stock,
+          lowStockAt: newProduct.lowStockAt,
+          cost: newProduct.cost,
+          price: newProduct.price
+        }
+      });
+      if (!product) {
+        setProductSaveStatus("No se pudo iniciar el alta. Revisá tus datos y el estado de la conexión.");
+        return;
       }
-    });
-    if (!savedProduct) {
-      setProductSaveStatus("No se pudo guardar. Revisa la conexion e intenta nuevamente.");
-      return;
-    }
-    setProductSaveStatus("Producto guardado y sincronizado.");
-    setNewCategoryName("");
-    setNewProduct({
-      name: "",
-      category: "",
-      supplier: "",
-      description: "",
-      publishable: true,
-      imageUrl: "",
-      imageUrls: [],
-      seoTitle: "",
-      seoDescription: "",
-      variantName: "Unico",
-      sku: "",
-      barcode: "",
-      stock: 1,
-      lowStockAt: 3,
-      cost: 0,
-      price: 0
-    });
-    setStockPage("control");
+      setPendingProductId(product.id);
+      await confirmProduct(product);
+    } finally { setIsSavingNewProduct(false); }
   };
   const uploadNewProductPhotos = async (files?: FileList | null) => {
     if (!files?.length) return;
@@ -1910,7 +1942,7 @@ function Stock({ onEditProduct }: { onEditProduct: (productId: string) => void }
           {stockTabs.map((tab) => {
             const Icon = tab.icon;
             return (
-              <button key={tab.id} className={clsx("stock-tab", stockPage === tab.id && "active")} onClick={() => setStockPage(tab.id)}>
+              <button key={tab.id} className={clsx("stock-tab", stockPage === tab.id && "active")} onClick={() => { setCreatedProductName(""); setStockPage(tab.id); }}>
                 <Icon size={18} weight="duotone" />
                 <span>{tab.label}</span>
               </button>
@@ -1926,6 +1958,7 @@ function Stock({ onEditProduct }: { onEditProduct: (productId: string) => void }
               <p>{products.length} producto(s){canSeeSupplier ? ` · Valorización a costo ${formatMoney(inventoryValuation)}` : ""}</p>
             </div>
           </header>
+          {createdProductName && <div className="persistence-notice" role="status">Producto guardado: {createdProductName}.</div>}
           <div className="inventory-toolbar">
             <label className="search-field">
               <MagnifyingGlass size={17} />
@@ -1969,106 +2002,110 @@ function Stock({ onEditProduct }: { onEditProduct: (productId: string) => void }
         )}
         {stockPage === "alta" && (
           <Panel title="Alta de producto">
-            <div className="form-grid one compact">
-              <label>
-                Producto
-                <input value={newProduct.name} onChange={(event) => setNewProduct({ ...newProduct, name: event.target.value })} placeholder="Ej: Llavero personalizado" />
-              </label>
-              <div className={clsx("form-grid", canSeeSupplier ? "two" : "one")}>
+            <form className="form-grid one compact" onSubmit={submitProduct} noValidate>
+              {!canSeeSupplier && <p role="status">Para agregar productos, ingresá con una cuenta de dueño o administrador.</p>}
+              <fieldset className="form-grid one compact product-create-fields" disabled={!canSeeSupplier || isSavingNewProduct || Boolean(pendingProductId)}>
                 <label>
-                  Categoria
-                  <select value={newProduct.category} onChange={(event) => setNewProduct({ ...newProduct, category: event.target.value })}>
-                    <option value="">Sin categoria</option>
-                    {availableCategories.map((category) => (
-                      <option key={category} value={category}>{category}</option>
-                    ))}
-                    <option value="__new">Agregar nueva categoria</option>
-                  </select>
+                  Producto
+                  <input value={newProduct.name} onChange={(event) => setNewProduct({ ...newProduct, name: event.target.value })} placeholder="Ej: Llavero personalizado" />
                 </label>
-                {newProduct.category === "__new" && (
+                <div className={clsx("form-grid", canSeeSupplier ? "two" : "one")}>
                   <label>
-                    Nueva categoria
-                    <input value={newCategoryName} onChange={(event) => setNewCategoryName(event.target.value)} placeholder="Ej: Marroquineria" />
+                    Categoria
+                    <select value={newProduct.category} onChange={(event) => setNewProduct({ ...newProduct, category: event.target.value })}>
+                      <option value="">Sin categoria</option>
+                      {availableCategories.map((category) => (
+                        <option key={category} value={category}>{category}</option>
+                      ))}
+                      <option value="__new">Agregar nueva categoria</option>
+                    </select>
                   </label>
-                )}
-                {canSeeSupplier && <label>
-                  Proveedor
-                  <input value={newProduct.supplier} onChange={(event) => setNewProduct({ ...newProduct, supplier: event.target.value })} placeholder="Proveedor" />
-                </label>}
-              </div>
-              <div className="product-photo-uploader">
-                <label className="secondary-action">
-                  <input type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={(event) => uploadNewProductPhotos(event.target.files)} />
-                  <PlusCircle size={18} /> Agregar fotos
-                </label>
-                <span className="muted-text">{newProductImageStatus || "Podés seleccionar varias imágenes JPG, PNG o WebP."}</span>
-                {newProduct.imageUrls.length > 0 && (
-                  <div className="new-product-photo-grid">
-                    {newProduct.imageUrls.map((url, index) => (
-                      <div key={url}>
-                        <img src={url} alt={`Foto ${index + 1}`} />
-                        <button type="button" title="Quitar foto" onClick={() => setNewProduct((current) => {
-                          const next = current.imageUrls.filter((item) => item !== url);
-                          return { ...current, imageUrls: next, imageUrl: next[0] ?? "" };
-                        })}><Trash size={16} /></button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-              <label>
-                Descripcion publicable
-                <input value={newProduct.description} onChange={(event) => setNewProduct({ ...newProduct, description: event.target.value })} placeholder="Texto corto para catalogo" />
-              </label>
-              <SeoGuidance
-                name={newProduct.name}
-                description={newProduct.description}
-                seoTitle={newProduct.seoTitle}
-                seoDescription={newProduct.seoDescription}
-                onTitleChange={(seoTitle) => setNewProduct({ ...newProduct, seoTitle })}
-                onDescriptionChange={(seoDescription) => setNewProduct({ ...newProduct, seoDescription })}
-              />
-              <div className="form-grid two">
+                  {newProduct.category === "__new" && (
+                    <label>
+                      Nueva categoria
+                      <input value={newCategoryName} onChange={(event) => setNewCategoryName(event.target.value)} placeholder="Ej: Marroquineria" />
+                    </label>
+                  )}
+                  {canSeeSupplier && <label>
+                    Proveedor
+                    <input value={newProduct.supplier} onChange={(event) => setNewProduct({ ...newProduct, supplier: event.target.value })} placeholder="Proveedor" />
+                  </label>}
+                </div>
+                <div className="product-photo-uploader">
+                  <label className="secondary-action">
+                    <input type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={(event) => uploadNewProductPhotos(event.target.files)} />
+                    <PlusCircle size={18} /> Agregar fotos
+                  </label>
+                  <span className="muted-text">{newProductImageStatus || "Podés seleccionar varias imágenes JPG, PNG o WebP."}</span>
+                  {newProduct.imageUrls.length > 0 && (
+                    <div className="new-product-photo-grid">
+                      {newProduct.imageUrls.map((url, index) => (
+                        <div key={url}>
+                          <img src={url} alt={`Foto ${index + 1}`} />
+                          <button type="button" title="Quitar foto" onClick={() => setNewProduct((current) => {
+                            const next = current.imageUrls.filter((item) => item !== url);
+                            return { ...current, imageUrls: next, imageUrl: next[0] ?? "" };
+                          })}><Trash size={16} /></button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 <label>
-                  Variante
-                  <input value={newProduct.variantName} onChange={(event) => setNewProduct({ ...newProduct, variantName: event.target.value })} />
+                  Descripcion publicable
+                  <input value={newProduct.description} onChange={(event) => setNewProduct({ ...newProduct, description: event.target.value })} placeholder="Texto corto para catalogo" />
                 </label>
+                <SeoGuidance
+                  name={newProduct.name}
+                  description={newProduct.description}
+                  seoTitle={newProduct.seoTitle}
+                  seoDescription={newProduct.seoDescription}
+                  onTitleChange={(seoTitle) => setNewProduct({ ...newProduct, seoTitle })}
+                  onDescriptionChange={(seoDescription) => setNewProduct({ ...newProduct, seoDescription })}
+                />
+                <div className="form-grid two">
+                  <label>
+                    Variante
+                    <input value={newProduct.variantName} onChange={(event) => setNewProduct({ ...newProduct, variantName: event.target.value })} />
+                  </label>
+                  <label>
+                    SKU
+                    <input value={newProduct.sku} onChange={(event) => setNewProduct({ ...newProduct, sku: event.target.value })} placeholder="Código interno único" />
+                  </label>
+                </div>
                 <label>
-                  SKU
-                  <input value={newProduct.sku} onChange={(event) => setNewProduct({ ...newProduct, sku: event.target.value })} placeholder="SKU interno" />
+                  Codigo de barra
+                  <input value={newProduct.barcode} onChange={(event) => setNewProduct({ ...newProduct, barcode: event.target.value })} placeholder="Opcional" />
                 </label>
-              </div>
-              <label>
-                Codigo de barra
-                <input value={newProduct.barcode} onChange={(event) => setNewProduct({ ...newProduct, barcode: event.target.value })} placeholder="Opcional" />
-              </label>
-              <div className="form-grid four">
-                <label>
-                  Stock
-                  <input type="number" min={0} value={newProduct.stock} onChange={(event) => setNewProduct({ ...newProduct, stock: Number(event.target.value) })} />
+                <div className="form-grid four">
+                  <label>
+                    Stock
+                    <input type="number" min={0} value={newProduct.stock} onChange={(event) => setNewProduct({ ...newProduct, stock: Number(event.target.value) })} />
+                  </label>
+                  <label>
+                    Min.
+                    <input type="number" min={0} value={newProduct.lowStockAt} onChange={(event) => setNewProduct({ ...newProduct, lowStockAt: Number(event.target.value) })} />
+                  </label>
+                  <label>
+                    Costo
+                    <input type="number" min={0} value={newProduct.cost} onChange={(event) => setNewProduct({ ...newProduct, cost: Number(event.target.value) })} />
+                  </label>
+                  <label>
+                    Precio
+                    <input type="number" min={0} value={newProduct.price} onChange={(event) => setNewProduct({ ...newProduct, price: Number(event.target.value) })} />
+                  </label>
+                </div>
+                <label className="check-row">
+                  <input type="checkbox" checked={newProduct.publishable} onChange={(event) => setNewProduct({ ...newProduct, publishable: event.target.checked })} />
+                  Preparar para catalogo online
                 </label>
-                <label>
-                  Min.
-                  <input type="number" min={0} value={newProduct.lowStockAt} onChange={(event) => setNewProduct({ ...newProduct, lowStockAt: Number(event.target.value) })} />
-                </label>
-                <label>
-                  Costo
-                  <input type="number" min={0} value={newProduct.cost} onChange={(event) => setNewProduct({ ...newProduct, cost: Number(event.target.value) })} />
-                </label>
-                <label>
-                  Precio
-                  <input type="number" min={0} value={newProduct.price} onChange={(event) => setNewProduct({ ...newProduct, price: Number(event.target.value) })} />
-                </label>
-              </div>
-              <label className="check-row">
-                <input type="checkbox" checked={newProduct.publishable} onChange={(event) => setNewProduct({ ...newProduct, publishable: event.target.checked })} />
-                Preparar para catalogo online
-              </label>
-              <button className="primary-action" onClick={submitProduct} disabled={!newProduct.name.trim() || !newProduct.sku.trim() || newProduct.price <= 0 || isUploadingNewProductImages}>
-                <PlusCircle size={19} /> Crear producto
+              </fieldset>
+              <button type="submit" className="primary-action" disabled={!canSeeSupplier || isSavingNewProduct || isUploadingNewProductImages}>
+                <PlusCircle size={19} /> {pendingProductId ? "Reintentar alta" : "Crear producto"}
               </button>
-              {productSaveStatus && <span className="muted-text">{productSaveStatus}</span>}
-            </div>
+              {productSaveStatus && <span role={isSavingNewProduct ? "status" : "alert"}>{productSaveStatus}</span>}
+              {pendingProductId && !isSavingNewProduct && <span className="muted-text">Si el código quedó duplicado, podés corregirlo desde Variantes y reintentar esta misma alta.</span>}
+            </form>
           </Panel>
         )}
         {stockPage === "movimiento" && (

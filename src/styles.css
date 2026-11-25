@@ -4976,6 +4976,13 @@ button.sync-pill {
   gap: 10px;
 }
 
+.product-create-fields {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-inline-size: 0;
+}
+
 .ai-assistant,
 .ai-product-tools {
   display: grid;
