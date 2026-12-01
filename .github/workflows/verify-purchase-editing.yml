@@ -1,0 +1,26 @@
+name: Verify purchase editing
+
+on:
+  push:
+    branches:
+      - verify-purchase-editing-20261201
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install PostgreSQL for isolated tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-16
+      - name: Verify application
+        run: npm run verify

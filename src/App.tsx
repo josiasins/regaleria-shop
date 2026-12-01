@@ -51,12 +51,14 @@ import { codeAlreadyUsed } from "./catalogCodes";
 import { uploadProductImage } from "./fileStorage";
 import { generateProductEnrichment } from "./productEnrichmentCloud";
 import { createReceiptPdf, formatMoney } from "./receipt";
+import { calculatePurchaseTotals, changePurchaseLineDiscount, formatPurchaseAmount, formatPurchaseMoney, parsePurchaseAmount, roundPurchaseMoney } from "./purchaseAmounts";
+import { sameOperationalValue } from "./operationalSync";
 import { loadCurrentAppRole } from "./securityCloud";
 import { StorefrontShop, StorefrontStudio } from "./StorefrontExperience";
 import { normalizeProductCommerce } from "./storefrontMerchandising";
 import { OnlineOrders } from "./OnlineOrders";
 import { subscribeToCloudOrders } from "./commerceCloud";
-import { canSeeFinancials, flushOperationalState, receiveCloudProducts, receiveCloudOrders, resetOperationalSession, salePaidAmount, salePaymentEntries, salePaymentStatus, useStore } from "./store";
+import { canManageOperationalRecords, canSeeFinancials, flushOperationalState, receiveCloudProducts, receiveCloudOrders, resetOperationalSession, salePaidAmount, salePaymentEntries, salePaymentStatus, useStore } from "./store";
 import { isCloudOperationsEnabled } from "./operationalCloud";
 import { isSupabaseConfigured, supabase } from "./supabaseClient";
 import type { CapitalEntryType, CashShiftAuditUpdateInput, Customer, Expense, ImportProductRow, OperationAuditEntry, PaymentMethod, Product, ProductUpdateInput, PurchaseDocumentType, PurchaseLine, PurchaseReceipt, Role, SaleAuditUpdateInput, SaleLine, SalePaymentStatus, StockMovementType, Supplier } from "./types";
@@ -161,6 +163,9 @@ type PurchaseDraft = {
   vatRate: number;
   shippingCost: number;
   shippingNote: string;
+  discountAmount: number;
+  discountReason: string;
+  totalAdjustment: number;
   lines: PurchaseLine[];
   aiExpected: string;
   aiSource: string;
@@ -209,6 +214,9 @@ function loadPurchaseDraft(): PurchaseDraft | null {
       vatRate: [0, 10.5, 21, 27].includes(draft.vatRate ?? 21) ? draft.vatRate ?? 21 : 21,
       shippingCost: Math.max(draft.shippingCost ?? 0, 0),
       shippingNote: draft.shippingNote ?? "",
+      discountAmount: draft.discountAmount ?? 0,
+      discountReason: draft.discountReason ?? "",
+      totalAdjustment: draft.totalAdjustment ?? 0,
       lines: Array.isArray(draft.lines) ? draft.lines : [],
       aiExpected: draft.aiExpected ?? "",
       aiSource: draft.aiSource ?? "",
@@ -2344,6 +2352,8 @@ function Purchases() {
   const [purchasePage, setPurchasePage] = useState<PurchasePage>(savedDraft?.purchasePage ?? "factura");
   const [receiptView, setReceiptView] = useState<PurchaseReceiptView>("comprobantes");
   const [editingReceipt, setEditingReceipt] = useState<PurchaseReceipt | null>(null);
+  const draftBeforeEdit = useRef<PurchaseDraft | null>(null);
+  const [purchaseStatus, setPurchaseStatus] = useState("");
   const [documentType, setDocumentType] = useState<PurchaseDocumentType>(savedDraft?.documentType ?? "factura");
   const [documentNumber, setDocumentNumber] = useState(savedDraft?.documentNumber ?? "");
   const [purchaseDate, setPurchaseDate] = useState(() => savedDraft?.purchaseDate ?? toDateInputValue());
@@ -2352,11 +2362,14 @@ function Purchases() {
   const [newSupplierName, setNewSupplierName] = useState(savedDraft?.newSupplierName ?? "");
   const [variantId, setVariantId] = useState(savedDraft?.variantId ?? products[0]?.variants[0]?.id ?? "");
   const [quantity, setQuantity] = useState(savedDraft?.quantity ?? 1);
-  const [unitCost, setUnitCost] = useState(savedDraft?.unitCost ?? 0);
+  const [unitCost, setUnitCost] = useState(savedDraft?.unitCost ?? products[0]?.variants[0]?.cost ?? 0);
   const [vatInputMode, setVatInputMode] = useState<PurchaseVatInputMode>(savedDraft?.vatInputMode ?? "con_iva");
   const [vatRate, setVatRate] = useState(savedDraft?.vatRate ?? 21);
   const [shippingCost, setShippingCost] = useState(savedDraft?.shippingCost ?? 0);
   const [shippingNote, setShippingNote] = useState(savedDraft?.shippingNote ?? "");
+  const [discountAmount, setDiscountAmount] = useState(savedDraft?.discountAmount ?? 0);
+  const [discountReason, setDiscountReason] = useState(savedDraft?.discountReason ?? "");
+  const [totalAdjustment, setTotalAdjustment] = useState(savedDraft?.totalAdjustment ?? 0);
   const [markPurchasePaid, setMarkPurchasePaid] = useState(false);
   const [purchasePaymentLines, setPurchasePaymentLines] = useState(() => [newPurchasePaymentLine()]);
   const [purchasePaymentStatus, setPurchasePaymentStatus] = useState("");
@@ -2382,74 +2395,73 @@ function Purchases() {
     () => getPurchasePaymentStates(activePurchaseReceipts, supplierPayments),
     [activePurchaseReceipts, supplierPayments]
   );
-  const purchaseTotal = purchaseLineTotal(lines) + shippingCost;
+  const totals = calculatePurchaseTotals({ lines, shippingCost, discountAmount, totalAdjustment });
+  const purchaseTotal = totals.total;
+  const linkedPayments = editingReceipt ? supplierPayments.filter((payment) => payment.receiptId === editingReceipt.id) : [];
+  const purchaseSupplier = editingReceipt && linkedPayments.length ? editingReceipt.supplier : resolveSupplierName(suppliers, supplierChoice, newSupplierName);
+  const lineDiscountTotal = roundPurchaseMoney(lines.reduce((sum, line) => sum + (line.discountAmount ?? 0), 0));
   const selectedPaymentReceipt = activePurchaseReceipts.find((receipt) => receipt.id === paymentReceiptId);
   const selectedReceiptPayments = supplierPayments.filter((payment) => payment.receiptId === paymentReceiptId);
   const selectedReceiptPaid = selectedReceiptPayments.reduce((sum, payment) => sum + payment.amount, 0);
   const selectedReceiptBalance = Math.max((selectedPaymentReceipt?.total ?? 0) - selectedReceiptPaid, 0);
   const hasPurchaseDraft = Boolean(
-    documentNumber.trim() || purchaseProductQuery.trim() || newSupplierName.trim() || lines.length || shippingCost || shippingNote.trim() || aiExpected.trim() || aiSource.trim() || aiFileName || aiDraftLines.length
+    documentNumber.trim() || purchaseProductQuery.trim() || newSupplierName.trim() || lines.length || shippingCost || shippingNote.trim() || discountAmount || discountReason.trim() || totalAdjustment || aiExpected.trim() || aiSource.trim() || aiFileName || aiDraftLines.length
   );
   useEffect(() => {
-    if (!selected) return;
-    setUnitCost(selected.variant.cost);
+    if (!variantId) {
+      setAutoCostPulse(false);
+      return;
+    }
     setAutoCostPulse(true);
     const timer = window.setTimeout(() => setAutoCostPulse(false), 650);
     return () => window.clearTimeout(timer);
-  }, [selected?.variant.id]);
+  }, [variantId]);
   const supplierBalances = suppliers.map((supplier) => {
     const purchasesTotal = activePurchaseReceipts.filter((receipt) => receipt.supplier === supplier.name).reduce((sum, receipt) => sum + receipt.total, 0);
     const paymentsTotal = supplierPayments.filter((payment) => payment.supplier === supplier.name).reduce((sum, payment) => sum + payment.amount, 0);
     return { supplier: supplier.name, balance: purchasesTotal - paymentsTotal, purchasesTotal, paymentsTotal };
   });
 
-  const resetPurchaseForm = () => {
+  const draft = useMemo<PurchaseDraft>(() => ({
+    purchasePage: purchasePage === "precarga" ? "precarga" : "factura",
+    documentType, documentNumber, purchaseDate, purchaseProductQuery, supplierChoice, newSupplierName, variantId, quantity, unitCost,
+    vatInputMode, vatRate, shippingCost, shippingNote, discountAmount, discountReason, totalAdjustment, lines, aiExpected, aiSource, aiFileName, aiDraftLines
+  }), [purchasePage, documentType, documentNumber, purchaseDate, purchaseProductQuery, supplierChoice, newSupplierName, variantId, quantity, unitCost, vatInputMode, vatRate, shippingCost, shippingNote, discountAmount, discountReason, totalAdjustment, lines, aiExpected, aiSource, aiFileName, aiDraftLines]);
+
+  const resetPurchaseForm = (restored?: PurchaseDraft | null) => {
     setEditingReceipt(null);
-    setDocumentNumber("");
-    setPurchaseDate(toDateInputValue());
-    setPurchaseProductQuery("");
-    setSupplierChoice(suppliers[0]?.id ?? "nuevo");
-    setNewSupplierName("");
-    setQuantity(1);
-    setUnitCost(0);
-    setVatInputMode("con_iva");
-    setVatRate(21);
-    setShippingCost(0);
-    setShippingNote("");
+    setDocumentType(restored?.documentType ?? documentType);
+    setDocumentNumber(restored?.documentNumber ?? "");
+    setPurchaseDate(restored?.purchaseDate ?? toDateInputValue());
+    setPurchaseProductQuery(restored?.purchaseProductQuery ?? "");
+    setSupplierChoice(restored?.supplierChoice ?? suppliers[0]?.id ?? "nuevo");
+    setNewSupplierName(restored?.newSupplierName ?? "");
+    setVariantId(restored?.variantId ?? products[0]?.variants[0]?.id ?? "");
+    setQuantity(restored?.quantity ?? 1);
+    setUnitCost(restored?.unitCost ?? products[0]?.variants[0]?.cost ?? 0);
+    setVatInputMode(restored?.vatInputMode ?? "con_iva");
+    setVatRate(restored?.vatRate ?? 21);
+    setShippingCost(restored?.shippingCost ?? 0);
+    setShippingNote(restored?.shippingNote ?? "");
+    setDiscountAmount(restored?.discountAmount ?? 0);
+    setDiscountReason(restored?.discountReason ?? "");
+    setTotalAdjustment(restored?.totalAdjustment ?? 0);
     setMarkPurchasePaid(false);
     setPurchasePaymentLines([newPurchasePaymentLine()]);
     setPurchasePaymentStatus("");
-    setLines([]);
-    clearPurchaseDraft();
+    setPurchaseStatus("");
+    setLines(restored?.lines ?? []);
+    if (!restored) clearPurchaseDraft();
+  };
+  const leaveReceiptEdit = () => {
+    resetPurchaseForm(draftBeforeEdit.current);
+    draftBeforeEdit.current = null;
   };
   useEffect(() => {
     if (editingReceipt) return;
-    if (!hasPurchaseDraft) {
-      clearPurchaseDraft();
-      return;
-    }
-    savePurchaseDraft({
-      purchasePage: purchasePage === "precarga" ? "precarga" : "factura",
-      documentType,
-      documentNumber,
-      purchaseDate,
-      purchaseProductQuery,
-      supplierChoice,
-      newSupplierName,
-      variantId,
-      quantity,
-      unitCost,
-      vatInputMode,
-      vatRate,
-      shippingCost,
-      shippingNote,
-      lines,
-      aiExpected,
-      aiSource,
-      aiFileName,
-      aiDraftLines
-    });
-  }, [aiDraftLines, aiExpected, aiFileName, aiSource, documentNumber, documentType, editingReceipt, hasPurchaseDraft, lines, newSupplierName, purchaseDate, purchasePage, purchaseProductQuery, quantity, shippingCost, shippingNote, supplierChoice, unitCost, variantId, vatInputMode, vatRate]);
+    if (hasPurchaseDraft) savePurchaseDraft(draft);
+    else clearPurchaseDraft();
+  }, [draft, editingReceipt, hasPurchaseDraft]);
   useEffect(() => {
     if (!hasPurchaseDraft || editingReceipt) return;
     const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
@@ -2461,7 +2473,13 @@ function Purchases() {
   }, [editingReceipt, hasPurchaseDraft]);
   const editReceipt = (receipt: PurchaseReceipt) => {
     const supplier = suppliers.find((item) => item.name.toLowerCase() === receipt.supplier.toLowerCase());
+    draftBeforeEdit.current = draft;
     setEditingReceipt(receipt);
+    setPurchaseStatus("");
+    setVariantId("");
+    setPurchaseProductQuery("");
+    setQuantity(1);
+    setUnitCost(0);
     setDocumentType(receipt.documentType);
     setDocumentNumber(receipt.documentNumber);
     setPurchaseDate(toDateInputValue(new Date(receipt.createdAt)));
@@ -2469,6 +2487,9 @@ function Purchases() {
     setNewSupplierName(supplier ? "" : receipt.supplier);
     setShippingCost(receipt.shippingCost);
     setShippingNote(receipt.shippingNote);
+    setDiscountAmount(receipt.discountAmount ?? 0);
+    setDiscountReason(receipt.discountReason ?? "");
+    setTotalAdjustment(receipt.totalAdjustment ?? 0);
     setLines(receipt.lines);
     setVatInputMode(receipt.lines[0]?.unitCostIncludesVat === false ? "sin_iva" : "con_iva");
     setVatRate(receipt.lines[0]?.vatRate ?? 21);
@@ -2477,8 +2498,15 @@ function Purchases() {
     setPurchasePaymentStatus("");
     setPurchasePage("editar");
   };
+  const selectPurchaseProduct = (id: string) => {
+    setVariantId(id);
+    setUnitCost(visiblePurchaseProductOptions.find(({ variant }) => variant.id === id)?.variant.cost ?? 0);
+  };
+  const changeLineAmount = (variant: string, change: (line: PurchaseLine) => PurchaseLine) => {
+    setLines((current) => current.map((line) => line.variantId === variant ? change(line) : line));
+  };
   const addLine = () => {
-    if (!selected || quantity < 1 || unitCost < 0) return;
+    if (!selected || !Number.isInteger(quantity) || quantity < 1 || unitCost < 0) return;
     const next = buildPurchaseLine(selected.product, selected.variant, quantity, unitCost, isFacturaA ? vatRate : 0, vatInputMode);
     setLines((current) => mergePurchaseLine(current, next));
     setVariantId("");
@@ -2487,19 +2515,29 @@ function Purchases() {
     setUnitCost(0);
   };
   const submitReceipt = () => {
-    const supplier = resolveSupplierName(suppliers, supplierChoice, newSupplierName);
-    const payments = purchasePaymentLines.filter((payment) => payment.amount > 0);
-    const paidAmount = payments.reduce((sum, payment) => sum + payment.amount, 0);
-    if (markPurchasePaid && Math.abs(paidAmount - purchaseTotal) > 0.01) {
-      setPurchasePaymentStatus(`Los pagos deben sumar ${formatMoney(purchaseTotal)} para marcar esta compra como pagada.`);
+    setPurchaseStatus("");
+    if (!totals.valid) return;
+    if (editingReceipt && !sameOperationalValue(editingReceipt, useStore.getState().purchaseReceipts.find((receipt) => receipt.id === editingReceipt.id))) {
+      setPurchaseStatus("Esta compra cambió mientras la editabas. Volvé a abrirla desde Compras recientes.");
       return;
     }
-    const input = { documentType, documentNumber, purchaseDate, supplier, lines, shippingCost, shippingNote, payments: markPurchasePaid ? payments : undefined };
-    const saved = editingReceipt ? updatePurchaseReceipt(editingReceipt.id, input, activeRole) : addPurchaseReceipt(input);
-    if (saved) {
-      resetPurchaseForm();
-      setPurchasePage("recientes");
+    const payments = purchasePaymentLines.filter((payment) => payment.amount > 0);
+    const paidAmount = payments.reduce((sum, payment) => sum + payment.amount, 0);
+    if (markPurchasePaid && roundPurchaseMoney(paidAmount) !== purchaseTotal) {
+      setPurchasePaymentStatus(`Los pagos deben sumar ${formatPurchaseMoney(purchaseTotal)} para marcar esta compra como pagada.`);
+      return;
     }
+    const input = { documentType, documentNumber, purchaseDate, supplier: purchaseSupplier, lines, shippingCost, shippingNote, discountAmount, discountReason, totalAdjustment, payments: markPurchasePaid ? payments : undefined };
+    const saved = editingReceipt ? updatePurchaseReceipt(editingReceipt.id, input, activeRole) : addPurchaseReceipt(input);
+    if (!saved) {
+      setPurchaseStatus(editingReceipt
+        ? "No se pudo guardar la corrección. Revisá los permisos, el stock disponible y el gasto asociado."
+        : "No se pudo registrar la compra. Revisá el comprobante y los importes.");
+      return;
+    }
+    if (editingReceipt) leaveReceiptEdit();
+    else resetPurchaseForm();
+    setPurchasePage("recientes");
   };
   const updatePurchasePaymentLine = (id: string, update: Partial<(typeof purchasePaymentLines)[number]>) => {
     setPurchasePaymentLines((current) => current.map((payment) => payment.id === id ? { ...payment, ...update } : payment));
@@ -2521,7 +2559,7 @@ function Purchases() {
     const payments = registeredPaymentLines.filter((payment) => payment.amount > 0);
     const total = payments.reduce((sum, payment) => sum + payment.amount, 0);
     if (!payments.length || total > selectedReceiptBalance + 0.01) {
-      setRegisteredPaymentStatus(`El pago no puede superar el saldo de ${formatMoney(selectedReceiptBalance)}.`);
+      setRegisteredPaymentStatus(`El pago no puede superar el saldo de ${formatPurchaseMoney(selectedReceiptBalance)}.`);
       return;
     }
     const created = payments.every((payment) => addSupplierPayment({
@@ -2592,7 +2630,7 @@ function Purchases() {
             const Icon = tab.icon;
             return (
               <button key={tab.id} className={clsx("module-tab", purchasePage === tab.id && "active")} onClick={() => {
-                if (tab.id === "factura" && editingReceipt) resetPurchaseForm();
+                if (editingReceipt) leaveReceiptEdit();
                 setPurchasePage(tab.id);
               }}>
                 <Icon size={18} weight="duotone" />
@@ -2642,13 +2680,13 @@ function Purchases() {
           {!editingReceipt && hasPurchaseDraft && (
             <div className="draft-notice">
               <span><ClockCounterClockwise size={17} /> Borrador guardado automáticamente en este dispositivo.</span>
-              <button className="secondary-action" onClick={resetPurchaseForm}>Descartar borrador</button>
+              <button className="secondary-action" onClick={() => resetPurchaseForm()}>Descartar borrador</button>
             </div>
           )}
           <div className="purchase-document-fields">
             <label>
               Proveedor
-              <select value={supplierChoice} onChange={(event) => setSupplierChoice(event.target.value)}>
+              <select value={supplierChoice} onChange={(event) => setSupplierChoice(event.target.value)} disabled={linkedPayments.length > 0}>
                 {suppliers.map((supplier) => (
                   <option key={supplier.id} value={supplier.id}>
                     {supplier.name}
@@ -2682,7 +2720,7 @@ function Purchases() {
             <div className="inline-notice">
               <label>
                 Nuevo proveedor
-                <input value={newSupplierName} onChange={(event) => setNewSupplierName(event.target.value)} placeholder="Proveedor mayorista" />
+                <input value={newSupplierName} onChange={(event) => setNewSupplierName(event.target.value)} placeholder="Proveedor mayorista" disabled={linkedPayments.length > 0} />
               </label>
               <span>Al registrar la compra quedará guardado automáticamente en Proveedores.</span>
             </div>
@@ -2694,7 +2732,7 @@ function Purchases() {
             </label>
             <label>
               Producto
-              <select value={variantId} onChange={(event) => setVariantId(event.target.value)}>
+              <select value={variantId} onChange={(event) => selectPurchaseProduct(event.target.value)}>
                 <option value="">Seleccionar producto</option>
                 {visiblePurchaseProductOptions.map(({ product, variant }) => <option key={variant.id} value={variant.id}>{product.name} · {variant.name} · {variant.sku || variant.barcode || "Sin codigo"} · Stock {variant.stock}</option>)}
               </select>
@@ -2721,9 +2759,9 @@ function Purchases() {
                 </label>
               </div>
               <div className="vat-preview">
-                <span>Neto unitario <strong>{formatMoney(vatPreview.unitNet)}</strong></span>
-                <span>IVA de esta línea <strong>{formatMoney(vatPreview.vatTotal)}</strong></span>
-                <span>Total con IVA <strong>{formatMoney(vatPreview.grossTotal)}</strong></span>
+                <span>Neto unitario <strong>{formatPurchaseMoney(vatPreview.unitNet)}</strong></span>
+                <span>IVA de esta línea <strong>{formatPurchaseMoney(vatPreview.vatTotal)}</strong></span>
+                <span>Total con IVA <strong>{formatPurchaseMoney(vatPreview.grossTotal)}</strong></span>
               </div>
             </section>
           )}
@@ -2734,39 +2772,68 @@ function Purchases() {
             </label>
             <div className={clsx("purchase-cost-field", autoCostPulse && "auto-filled-field")}>
               <label htmlFor="purchase-unit-cost">{isFacturaA ? `Costo por producto (${vatInputMode === "con_iva" ? "con IVA" : "sin IVA"})` : "Costo por producto"}</label>
-              <input id="purchase-unit-cost" type="number" min={0} value={unitCost} onChange={(event) => setUnitCost(Number(event.target.value))} />
+              <PurchaseAmountInput id="purchase-unit-cost" value={unitCost} onChange={setUnitCost} />
               <span>{autoCostPulse ? "Costo anterior precargado" : "Editable para esta compra"}</span>
             </div>
-            <button className="secondary-action" onClick={addLine} disabled={!selected || quantity < 1}>
+            <button className="secondary-action" onClick={addLine} disabled={!selected || !Number.isInteger(quantity) || quantity < 1}>
               <PlusCircle size={18} /> Agregar
             </button>
           </div>
-          <PurchaseLines lines={lines} onRemove={(variant) => setLines((current) => current.filter((line) => line.variantId !== variant))} />
+          <PurchaseLines
+            lines={lines}
+            onRemove={(variant) => setLines((current) => current.filter((line) => line.variantId !== variant))}
+            onChangeCost={(variant, amount) => changeLineAmount(variant, (line) => changePurchaseLineCost(line, amount))}
+            onChangeDiscount={(variant, amount) => changeLineAmount(variant, (line) => changePurchaseLineDiscount(line, amount))}
+          />
           <div className="form-grid two purchase-shipping">
             <label>
               Costo de envío
-              <input type="number" min={0} value={shippingCost} onChange={(event) => setShippingCost(Number(event.target.value))} />
+              <PurchaseAmountInput value={shippingCost} onChange={setShippingCost} />
             </label>
             <label>
               Detalle de envío
               <input value={shippingNote} onChange={(event) => setShippingNote(event.target.value)} placeholder="Transporte, guía o modalidad" />
             </label>
           </div>
+          <section className="purchase-adjustments" aria-label="Descuentos y total">
+            <div className="form-grid two">
+              <label>
+                Descuento general ($)
+                <PurchaseAmountInput value={discountAmount} onChange={setDiscountAmount} />
+              </label>
+              <label>
+                Motivo del descuento (opcional)
+                <input value={discountReason} onChange={(event) => setDiscountReason(event.target.value)} placeholder="Ej. Bonificación del proveedor" />
+              </label>
+            </div>
+            <div className="purchase-total-field">
+              <label>
+                Total final editable ($)
+                <PurchaseAmountInput value={purchaseTotal} onChange={(amount) => setTotalAdjustment(roundPurchaseMoney(amount - totals.beforeAdjustment))} disabled={!lines.length} />
+              </label>
+              <div className="purchase-total-breakdown">
+                {lineDiscountTotal > 0 && <span>Descuentos por producto {formatPurchaseMoney(lineDiscountTotal)}</span>}
+                {totalAdjustment !== 0 && (
+                  <span>Ajuste al total {totalAdjustment > 0 ? "+" : "−"}{formatPurchaseMoney(Math.abs(totalAdjustment))} <button className="text-action" onClick={() => setTotalAdjustment(0)}>Quitar ajuste</button></span>
+                )}
+              </div>
+            </div>
+            {lines.length > 0 && !totals.valid && <p className="error-text" role="alert">Revisá los descuentos y el total final. Los descuentos no pueden superar el importe de los productos y el total debe cubrir el envío.</p>}
+          </section>
           <div className="checkout-row">
             <div>
-              {isFacturaA ? <>
-                <span>Neto productos {formatMoney(purchaseNetTotal(lines))} · IVA {formatMoney(purchaseVatTotal(lines))}</span>
-                <strong>Total con IVA {formatMoney(purchaseLineTotal(lines) + shippingCost)}</strong>
-              </> : <>
-                <span>Total compra</span>
-                <strong>{formatMoney(purchaseLineTotal(lines) + shippingCost)}</strong>
-              </>}
+              {isFacturaA ? (
+                <span>Neto {formatPurchaseMoney(totals.netTotal)} · IVA {formatPurchaseMoney(totals.vatTotal)}</span>
+              ) : <span>Total compra</span>}
+              <strong>{isFacturaA && "Total con IVA "}{formatPurchaseMoney(purchaseTotal)}</strong>
             </div>
-            <button className="primary-action" onClick={submitReceipt} disabled={!resolveSupplierName(suppliers, supplierChoice, newSupplierName).trim() || !documentNumber.trim() || !lines.length}>
+            <button className="primary-action" onClick={submitReceipt} disabled={!purchaseSupplier.trim() || !documentNumber.trim() || !lines.length || !totals.valid}>
               {editingReceipt ? <CheckCircle size={19} /> : <Truck size={19} />}
               {editingReceipt ? "Guardar cambios" : "Registrar compra"}
             </button>
           </div>
+          {purchaseStatus && <p className="error-text" role="alert">{purchaseStatus}</p>}
+          {linkedPayments.length > 0 && <p className="muted-text">Pagos vinculados {formatPurchaseMoney(linkedPayments.reduce((sum, payment) => sum + payment.amount, 0))} · {editingReceipt?.supplier}</p>}
           {!editingReceipt && (
             <section className="purchase-payment-entry" aria-label="Pago de esta compra">
               <label className="check-row">
@@ -2776,14 +2843,14 @@ function Purchases() {
               {markPurchasePaid && <>
                 <div className="purchase-payment-heading"><strong>Cómo se pagó</strong><span>Podés dividir el total entre distintos medios.</span></div>
                 <PurchasePaymentLineEditor lines={purchasePaymentLines} onChange={updatePurchasePaymentLine} onAdd={() => setPurchasePaymentLines((current) => [...current, newPurchasePaymentLine()])} onRemove={(id) => setPurchasePaymentLines((current) => current.length > 1 ? current.filter((payment) => payment.id !== id) : current)} />
-                <div className="purchase-payment-total"><span>Pagado {formatMoney(purchasePaymentLines.reduce((sum, payment) => sum + payment.amount, 0))}</span><strong>Total {formatMoney(purchaseTotal)}</strong></div>
+                <div className="purchase-payment-total"><span>Pagado {formatPurchaseMoney(purchasePaymentLines.reduce((sum, payment) => sum + payment.amount, 0))}</span><strong>Total {formatPurchaseMoney(purchaseTotal)}</strong></div>
                 {purchasePaymentStatus && <span className="error-text">{purchasePaymentStatus}</span>}
               </>}
             </section>
           )}
           {editingReceipt && (
             <button className="secondary-action full" onClick={() => {
-              resetPurchaseForm();
+              leaveReceiptEdit();
               setPurchasePage("recientes");
             }}>
               <ArrowLeft size={18} /> Cancelar edición
@@ -2804,7 +2871,7 @@ function Purchases() {
               </button>
             </div>
           </div>
-          <PurchaseReceiptList receipts={activePurchaseReceipts} paymentStates={receiptPaymentStates} view={receiptView} onEdit={editReceipt} onDelete={removeReceipt} />
+          <PurchaseReceiptList receipts={activePurchaseReceipts} paymentStates={receiptPaymentStates} view={receiptView} onEdit={canManageOperationalRecords(activeRole) ? editReceipt : undefined} onDelete={removeReceipt} />
         </Panel>
       )}
       {purchasePage === "eliminadas" && (
@@ -2822,8 +2889,8 @@ function Purchases() {
           <DataList
             items={supplierBalances.map((item) => ({
               title: item.supplier,
-              meta: `Compras ${formatMoney(item.purchasesTotal)} · Pagos ${formatMoney(item.paymentsTotal)}`,
-              value: formatMoney(item.balance)
+              meta: `Compras ${formatPurchaseMoney(item.purchasesTotal)} · Pagos ${formatPurchaseMoney(item.paymentsTotal)}`,
+              value: formatPurchaseMoney(item.balance)
             }))}
           />
         </Panel>
@@ -2840,12 +2907,12 @@ function Purchases() {
               }}>
                 <option value="">Seleccionar comprobante</option>
                 {activePurchaseReceipts.map((receipt) => (
-                  <option key={receipt.id} value={receipt.id}>{receipt.number} · {receipt.supplier} · {formatMoney(receipt.total)}</option>
+                  <option key={receipt.id} value={receipt.id}>{receipt.number} · {receipt.supplier} · {formatPurchaseMoney(receipt.total)}</option>
                 ))}
               </select>
             </label>
             {selectedPaymentReceipt && <>
-              <div className="supplier-payment-summary"><span>{selectedPaymentReceipt.supplier} · Total factura {formatMoney(selectedPaymentReceipt.total)}</span><strong>Saldo a pagar {formatMoney(selectedReceiptBalance)}</strong></div>
+              <div className="supplier-payment-summary"><span>{selectedPaymentReceipt.supplier} · Total factura {formatPurchaseMoney(selectedPaymentReceipt.total)}</span><strong>Saldo a pagar {formatPurchaseMoney(selectedReceiptBalance)}</strong></div>
               <PurchasePaymentLineEditor lines={registeredPaymentLines} onChange={updateRegisteredPaymentLine} onAdd={() => setRegisteredPaymentLines((current) => [...current, newPurchasePaymentLine()])} onRemove={(id) => setRegisteredPaymentLines((current) => current.length > 1 ? current.filter((payment) => payment.id !== id) : current)} />
               <button className="primary-action" aria-label="Confirmar pago de factura" onClick={submitSupplierPayment} disabled={selectedReceiptBalance <= 0}>
                 <Wallet size={18} /> Registrar pago
@@ -5329,7 +5396,7 @@ function PurchasePaymentLineEditor({
           </label>
           <label>
             Monto
-            <input aria-label={`Monto del pago ${index + 1}`} type="number" min={0} value={payment.amount} onChange={(event) => onChange(payment.id, { amount: Number(event.target.value) || 0 })} />
+            <PurchaseAmountInput label={`Monto del pago ${index + 1}`} value={payment.amount} onChange={(amount) => onChange(payment.id, { amount })} />
           </label>
           <label>
             Referencia
@@ -5388,12 +5455,12 @@ function PurchaseReceiptList({
                 <span className={clsx("payment-chip", paymentState)}>{paymentState === "pagada" ? "Pagada" : paymentState === "parcial" ? "Pago parcial" : "Pendiente de pago"}</span>
               </header>
               <div className="purchase-receipt-reference"><strong>{receipt.number}</strong><span>{receipt.documentNumber || "Sin numero"} · {new Date(receipt.createdAt).toLocaleDateString("es-AR")}</span></div>
-              <div className="purchase-receipt-total"><span>Total comprado</span><strong>{formatMoney(receipt.total)}</strong></div>
+              <div className="purchase-receipt-total"><span>Total comprado</span><strong>{formatPurchaseMoney(receipt.total)}</strong></div>
               <section className="purchase-receipt-lines" aria-label={`Artículos de ${receipt.number}`}>
                 <span>Artículos</span>
                 <ul>{receipt.lines.map((line) => <li key={line.variantId}><strong>{line.quantity}</strong><span>{line.name}</span></li>)}</ul>
               </section>
-              {receipt.shippingCost > 0 && <small>Envío incluido: {formatMoney(receipt.shippingCost)}</small>}
+              {receipt.shippingCost > 0 && <small>Envío incluido: {formatPurchaseMoney(receipt.shippingCost)}</small>}
               {renderActions(receipt)}
             </article>
           );
@@ -5407,7 +5474,7 @@ function PurchaseReceiptList({
         <article className="purchase-receipt-list-row" key={receipt.id}>
           <div className="purchase-receipt-list-heading"><span>Compra a proveedor</span><strong>{receipt.supplier}</strong><small>{receipt.number} · {receipt.documentNumber || "Sin numero"} · {new Date(receipt.createdAt).toLocaleDateString("es-AR")}</small></div>
           <ul className="purchase-receipt-list-lines">{receipt.lines.map((line) => <li key={line.variantId}><strong>{line.quantity}</strong><span>{line.name}</span></li>)}</ul>
-          <div className="purchase-receipt-list-total"><span className={clsx("payment-chip", getPaymentState(receipt))}>{receipt.deletedAt ? "Anulada" : getPaymentState(receipt) === "pagada" ? "Pagada" : getPaymentState(receipt) === "parcial" ? "Pago parcial" : "Pendiente de pago"}</span><strong>{formatMoney(receipt.total)}</strong></div>
+          <div className="purchase-receipt-list-total"><span className={clsx("payment-chip", getPaymentState(receipt))}>{receipt.deletedAt ? "Anulada" : getPaymentState(receipt) === "pagada" ? "Pagada" : getPaymentState(receipt) === "parcial" ? "Pago parcial" : "Pendiente de pago"}</span><strong>{formatPurchaseMoney(receipt.total)}</strong></div>
           {renderActions(receipt)}
         </article>
       ))}
@@ -5461,24 +5528,72 @@ function CartLines({ lines, onRemove, onChangeQuantity }: { lines: SaleLine[]; o
   );
 }
 
-function PurchaseLines({ lines, onRemove }: { lines: PurchaseLine[]; onRemove: (variantId: string) => void }) {
-  if (!lines.length) {
-    return <div className="empty-lines">Sin productos de compra cargados.</div>;
-  }
+function PurchaseAmountInput({ value, onChange, id, label, disabled }: {
+  value: number;
+  onChange: (amount: number) => void;
+  id?: string;
+  label?: string;
+  disabled?: boolean;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
   return (
-    <div className="cart-lines">
-      {lines.map((line) => (
-        <div key={line.variantId}>
-          <div>
-            <strong>{line.name}</strong>
-            <span>{line.quantity} x {formatMoney(line.unitCost)} · {line.sku}{line.vatSubtotal ? ` · IVA ${formatMoney(line.vatSubtotal)}` : ""}</span>
+    <input
+      id={id}
+      aria-label={label}
+      type="text"
+      inputMode="decimal"
+      disabled={disabled}
+      value={draft !== null && parsePurchaseAmount(draft) === value ? draft : formatPurchaseAmount(value)}
+      onChange={(event) => {
+        const next = event.target.value;
+        if (!/^\s*(?:\$\s*)?[\d.]*(?:,\d{0,2})?\s*$/.test(next)) return;
+        const amount = parsePurchaseAmount(next);
+        if (!Number.isFinite(amount) || !Number.isSafeInteger(Math.round(amount * 100))) return;
+        setDraft(next);
+        onChange(amount);
+      }}
+      onBlur={() => setDraft(null)}
+    />
+  );
+}
+
+function PurchaseLines({ lines, onRemove, onChangeCost, onChangeDiscount }: {
+  lines: PurchaseLine[];
+  onRemove: (variantId: string) => void;
+  onChangeCost?: (variantId: string, amount: number) => void;
+  onChangeDiscount?: (variantId: string, amount: number) => void;
+}) {
+  if (!lines.length) return <div className="empty-lines">Sin productos de compra cargados.</div>;
+  return (
+    <div className={clsx("cart-lines", onChangeCost && "editable-purchase-lines")}>
+      {lines.map((line) => {
+        const isNetCost = line.unitCostIncludesVat === false && line.unitNetCost !== undefined;
+        const costLabel = line.vatRate ? (isNetCost ? "Costo unitario sin IVA" : "Costo unitario con IVA") : "Costo unitario";
+        return (
+          <div key={line.variantId}>
+            <div className="purchase-line-product">
+              <strong>{line.name}</strong>
+              <span>{line.quantity} {onChangeCost ? "u." : `x ${formatPurchaseMoney(line.unitCost)}`} · {line.sku}{line.vatSubtotal ? ` · IVA ${formatPurchaseMoney(line.vatSubtotal)}` : ""}</span>
+            </div>
+            {onChangeCost && onChangeDiscount && (
+              <div className="purchase-line-amounts">
+                <label>
+                  {costLabel} ($)
+                  <PurchaseAmountInput label={`${costLabel} de ${line.name}`} value={isNetCost ? line.unitNetCost! : line.unitCost} onChange={(amount) => onChangeCost(line.variantId, amount)} />
+                </label>
+                <label>
+                  Descuento de la línea ($)
+                  <PurchaseAmountInput label={`Descuento de ${line.name}`} value={line.discountAmount ?? 0} onChange={(amount) => onChangeDiscount(line.variantId, amount)} />
+                </label>
+              </div>
+            )}
+            <strong className="purchase-line-subtotal">{formatPurchaseMoney(line.subtotal)}</strong>
+            <button className="icon-button" type="button" aria-label={`Quitar ${line.name}`} onClick={() => onRemove(line.variantId)}>
+              <Trash size={17} />
+            </button>
           </div>
-          <strong>{formatMoney(line.subtotal)}</strong>
-          <button className="icon-button" title="Quitar linea" onClick={() => onRemove(line.variantId)}>
-            <Trash size={17} />
-          </button>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -5589,22 +5704,20 @@ function buildUiSaleLine(product: Product, variant: Product["variants"][number],
   };
 }
 
-function roundPurchaseMoney(value: number) {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
-}
-
 function calculatePurchaseVat(inputCost: number, quantity: number, vatRate: number, inputMode: PurchaseVatInputMode) {
   const rate = Math.max(vatRate, 0) / 100;
   const unitNet = rate > 0 && inputMode === "con_iva" ? inputCost / (1 + rate) : inputCost;
   const unitVat = unitNet * rate;
   const unitGross = unitNet + unitVat;
+  const netTotal = roundPurchaseMoney(unitNet * quantity);
+  const grossTotal = roundPurchaseMoney(unitGross * quantity);
   return {
     unitNet: roundPurchaseMoney(unitNet),
     unitVat: roundPurchaseMoney(unitVat),
     unitGross: roundPurchaseMoney(unitGross),
-    netTotal: roundPurchaseMoney(unitNet * quantity),
-    vatTotal: roundPurchaseMoney(unitVat * quantity),
-    grossTotal: roundPurchaseMoney(unitGross * quantity)
+    netTotal,
+    vatTotal: roundPurchaseMoney(grossTotal - netTotal),
+    grossTotal
   };
 }
 
@@ -5682,35 +5795,24 @@ function mergeLine(lines: SaleLine[], next: SaleLine) {
   return lines.map((line) => (line.variantId === next.variantId ? { ...line, quantity: line.quantity + next.quantity } : line));
 }
 
+function changePurchaseLineCost(line: PurchaseLine, cost: number, quantity = line.quantity) {
+  const vat = calculatePurchaseVat(cost, quantity, line.vatRate ?? 0, line.unitCostIncludesVat === false ? "sin_iva" : "con_iva");
+  const updated = { ...line, quantity, unitCost: vat.unitGross, unitNetCost: vat.unitNet, unitVat: vat.unitVat,
+    subtotal: vat.grossTotal, netSubtotal: vat.netTotal, vatSubtotal: vat.vatTotal, discountAmount: undefined };
+  return line.discountAmount ? changePurchaseLineDiscount(updated, line.discountAmount) : updated;
+}
+
 function mergePurchaseLine(lines: PurchaseLine[], next: PurchaseLine) {
   const found = lines.find((line) => line.variantId === next.variantId);
   if (!found) return [...lines, next];
-  return lines.map((line) =>
-    line.variantId === next.variantId
-      ? {
-          ...line,
-          quantity: line.quantity + next.quantity,
-          unitCost: next.unitCost,
-          subtotal: (line.quantity + next.quantity) * next.unitCost
-        }
-      : line
-  );
+  const cost = next.unitCostIncludesVat === false ? next.unitNetCost ?? next.unitCost : next.unitCost;
+  return lines.map((line) => line.variantId === next.variantId
+    ? changePurchaseLineCost({ ...next, discountAmount: line.discountAmount }, cost, line.quantity + next.quantity)
+    : line);
 }
 
 function saleLineTotal(lines: SaleLine[]) {
   return lines.reduce((sum, line) => sum + line.quantity * line.unitPrice, 0);
-}
-
-function purchaseLineTotal(lines: PurchaseLine[]) {
-  return lines.reduce((sum, line) => sum + line.subtotal, 0);
-}
-
-function purchaseNetTotal(lines: PurchaseLine[]) {
-  return lines.reduce((sum, line) => sum + (line.netSubtotal ?? line.subtotal), 0);
-}
-
-function purchaseVatTotal(lines: PurchaseLine[]) {
-  return lines.reduce((sum, line) => sum + (line.vatSubtotal ?? 0), 0);
 }
 
 function slugify(value: string) {

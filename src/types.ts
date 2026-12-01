@@ -267,6 +267,7 @@ export interface TransferDraftInput {
 
 export interface Expense {
   id: string;
+  purchaseReceiptId?: string;
   category: string;
   amount: number;
   vendor: string;
@@ -296,6 +297,7 @@ export interface PurchaseLine {
   subtotal: number;
   netSubtotal?: number;
   vatSubtotal?: number;
+  discountAmount?: number;
 }
 
 export interface PurchaseReceipt {
@@ -307,6 +309,9 @@ export interface PurchaseReceipt {
   lines: PurchaseLine[];
   shippingCost: number;
   shippingNote: string;
+  discountAmount?: number;
+  discountReason?: string;
+  totalAdjustment?: number;
   netTotal?: number;
   vatTotal?: number;
   total: number;
@@ -324,6 +329,9 @@ export interface PurchaseReceiptDraftInput {
   lines: PurchaseLine[];
   shippingCost: number;
   shippingNote: string;
+  discountAmount?: number;
+  discountReason?: string;
+  totalAdjustment?: number;
   payments?: PurchasePaymentDraft[];
 }
 
