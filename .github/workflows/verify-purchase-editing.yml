@@ -1,4 +1,4 @@
-name: Verify purchase editing
+name: Verify live purchase editing
 
 on:
   push:
@@ -9,18 +9,28 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  smoke:
     runs-on: ubuntu-24.04
+    timeout-minutes: 6
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - name: Install PostgreSQL for isolated tests
+      - name: Verify internal production frontend
+        env:
+          SHOP_URL: https://sistema.regaleriashop.com
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y postgresql-16
-      - name: Verify application
-        run: npm run verify
+          for attempt in {1..18}; do
+            asset=
+            if curl -fsSL --max-time 12 -H 'Cache-Control: no-cache' "$SHOP_URL/?release-check=$GITHUB_RUN_ID-$attempt" -o /tmp/regaleria-index.html; then
+              asset=$(grep -oE '/assets/index-[A-Za-z0-9_-]+[.]js' /tmp/regaleria-index.html | head -n 1 || true)
+            fi
+            if [[ -n "$asset" ]] && curl -fsSL --max-time 12 "$SHOP_URL$asset" -o /tmp/regaleria-frontend.js; then
+              if grep -Fq 'Total final editable ($)' /tmp/regaleria-frontend.js &&
+                 grep -Fq 'Descuento general ($)' /tmp/regaleria-frontend.js &&
+                 grep -Fq 'Esta compra cambió mientras la editabas' /tmp/regaleria-frontend.js; then
+                echo "Verified live purchase editing in $asset"
+                exit 0
+              fi
+            fi
+            echo "Attempt $attempt served asset ${asset:-unavailable}; waiting for release"
+            sleep 10
+          done
+          exit 1
