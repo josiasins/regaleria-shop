@@ -5339,6 +5339,25 @@ label {
   padding-top: 4px;
 }
 
+.purchase-adjustments {
+  display: grid;
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.purchase-total-field {
+  display: grid;
+  grid-template-columns: minmax(0, 240px) minmax(0, 1fr);
+  align-items: end;
+  gap: 12px;
+}
+
+.purchase-total-breakdown {
+  display: grid;
+  gap: 4px;
+  font-size: 0.85rem;
+}
+
 .purchase-payment-entry,
 .supplier-payment-form {
   display: grid;
@@ -5433,6 +5452,43 @@ label {
   margin-top: 3px;
   color: oklch(54% 0.026 158);
   font-size: 0.9rem;
+}
+
+.editable-purchase-lines > div {
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.4fr) auto 40px;
+}
+
+.purchase-line-amounts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.purchase-line-product {
+  overflow-wrap: anywhere;
+}
+
+.purchase-line-subtotal {
+  white-space: nowrap;
+}
+
+@media (max-width: 900px) {
+  .cart-lines.editable-purchase-lines > div {
+    grid-template-columns: minmax(0, 1fr) auto 40px;
+  }
+
+  .editable-purchase-lines .purchase-line-amounts {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .cart-lines.editable-purchase-lines .purchase-line-subtotal {
+    grid-column: 2;
+  }
+
+  .purchase-total-field {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .stock-list {

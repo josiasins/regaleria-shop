@@ -26,6 +26,9 @@ function mergeValue(base: any, local: any, remote: any, path: string): any {
   if (!localChanged) return remote;
   if (!remoteChanged) return local;
   if (path.endsWith(".stock")) throw new OperationalConflict("El stock cambió en otro equipo. Tus cambios siguen conservados para revisión.");
+  if (/^purchaseReceipts\.[^.]+$/.test(path) && !sameOperationalValue(local, remote)) {
+    throw new OperationalConflict("La misma compra cambió en otro equipo. Tus cambios siguen conservados para revisión.");
+  }
   // Two separate operations can produce the same stock quantity. Never treat
   // matching quantities as proof that both stock movements were committed.
   if (Array.isArray(base) && Array.isArray(local) && Array.isArray(remote)) {

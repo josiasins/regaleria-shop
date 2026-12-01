@@ -492,6 +492,65 @@ describe("Regaleria app", () => {
     expect(receipt).toMatchObject({ netTotal: 10000, vatTotal: 2100, total: 12100 });
   });
 
+  it("edits Argentine currency, discounts and the final total, then corrects the receipt without duplicating stock or payments", async () => {
+    const user = userEvent.setup();
+    const original = useStore.getState().products[0];
+    const variant = original.variants[0];
+    useStore.setState({ products: [{ ...original, variants: [{ ...variant, cost: 3422.5 }, ...original.variants.slice(1)] }, ...useStore.getState().products.slice(1)] });
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Compras" }));
+    const setAmount = (label: string | RegExp, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    const unitCost = /^Costo unitario de /;
+    const lineDiscount = /^Descuento de /;
+    await user.selectOptions(screen.getByLabelText("Producto"), original.variants[1].id);
+    expect(screen.getByLabelText("Costo por producto")).toHaveValue("10.500");
+    await user.selectOptions(screen.getByLabelText("Producto"), variant.id);
+    expect(screen.getByLabelText("Costo por producto")).toHaveValue("3.422,5");
+    await user.type(screen.getByLabelText("Numero de comprobante"), "PESOS-101");
+    setAmount("Costo por producto", "3.422");
+    await user.click(screen.getByRole("button", { name: "Agregar" }));
+    expect(screen.getByLabelText(unitCost)).toHaveValue("3.422");
+    setAmount(unitCost, "4.050,50");
+    setAmount(lineDiscount, "50,50");
+    setAmount("Costo de envío", "200");
+    setAmount("Descuento general ($)", "100");
+    await user.type(screen.getByLabelText("Motivo del descuento (opcional)"), "Promoción");
+    expect(screen.getByLabelText("Total final editable ($)")).toHaveValue("4.100");
+    setAmount("Total final editable ($)", "4.000");
+    setAmount(unitCost, "4.100,50");
+    expect(screen.getByLabelText("Total final editable ($)")).toHaveValue("4.050");
+    await user.click(screen.getByLabelText("Compra pagada"));
+    await user.click(screen.getByRole("button", { name: "Registrar compra" }));
+
+    const before = useStore.getState();
+    const receipt = before.purchaseReceipts[0];
+    expect(receipt).toMatchObject({ total: 4050, discountAmount: 100, discountReason: "Promoción", totalAdjustment: -100, lines: [{ unitCost: 4100.5, discountAmount: 50.5, subtotal: 4050 }] });
+    expect(before.products[0].variants[0].stock).toBe(variant.stock + 1);
+    await user.click(screen.getByRole("button", { name: "Factura o remito" }));
+    await user.type(screen.getByLabelText("Numero de comprobante"), "BORRADOR-PENDIENTE");
+    await user.click(screen.getByRole("button", { name: "Compras recientes" }));
+    await user.click(screen.getByRole("button", { name: "Lista" }));
+    await user.click(screen.getByRole("button", { name: "Editar" }));
+    expect(screen.getByLabelText(lineDiscount)).toHaveValue("50,5");
+    expect(screen.getByLabelText("Motivo del descuento (opcional)")).toHaveValue("Promoción");
+    expect(screen.getByLabelText("Proveedor")).toBeDisabled();
+    setAmount("Descuento general ($)", "9.000");
+    expect(screen.getByRole("button", { name: "Guardar cambios" })).toBeDisabled();
+    setAmount("Descuento general ($)", "50");
+    await user.click(screen.getByRole("button", { name: "Guardar cambios" }));
+
+    const after = useStore.getState();
+    expect(after.purchaseReceipts).toHaveLength(1);
+    expect(after.purchaseReceipts[0]).toMatchObject({ id: receipt.id, createdAt: receipt.createdAt, total: 4100 });
+    expect(after.products[0].variants[0].stock).toBe(variant.stock + 1);
+    expect(after.movements).toEqual(before.movements);
+    expect(after.supplierPayments).toEqual(before.supplierPayments);
+    expect(after.expenses.find((expense) => expense.purchaseReceiptId === receipt.id)?.amount).toBe(4100);
+    expect(after.operationAuditEntries[0]).toMatchObject({ entityId: receipt.id, before: { total: 4050 }, after: { total: 4100 } });
+    await user.click(screen.getByRole("button", { name: "Factura o remito" }));
+    expect(screen.getByLabelText("Numero de comprobante")).toHaveValue("BORRADOR-PENDIENTE");
+  });
+
   it("can create and edit customers and suppliers", async () => {
     const user = userEvent.setup();
     render(<App />);

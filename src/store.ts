@@ -6,6 +6,8 @@ import { deleteCloudProduct, loadCloudCatalog } from "./catalogCloud";
 import { loadCloudCommerce, manageCloudOrder, saveCloudOrder } from "./commerceCloud";
 import { businessProfile, capitalEntries, cashClosures, cashShifts, categories, customers, expenses, movements, onlineOrders, products, purchaseReceipts, quotes, rolePermissions, sales, supplierPayments, suppliers, transfers } from "./data";
 import { isCloudOperationsEnabled, loadCloudOperations, saveCloudOperations } from "./operationalCloud";
+import { calculatePurchaseTotals } from "./purchaseAmounts";
+import { toDateTimeInput } from "./dates";
 import type {
   BusinessProfile,
   BusinessProfileInput,
@@ -316,7 +318,7 @@ function makeOperationAuditEntry(input: Omit<OperationAuditEntry, "id" | "create
   };
 }
 
-function canManageOperationalRecords(requestedBy: Role) {
+export function canManageOperationalRecords(requestedBy: Role) {
   return requestedBy === "dueno" || requestedBy === "administrador" || requestedBy === "encargado";
 }
 
@@ -534,24 +536,27 @@ function stockMovementsForPurchaseDelta(deltas: (PurchaseLine & { quantity: numb
 }
 
 function makePurchaseReceiptFromInput(input: PurchaseReceiptDraftInput, existing?: PurchaseReceipt): PurchaseReceipt | null {
-  const cleanLines = input.lines.filter((line) => line.quantity > 0 && line.unitCost >= 0);
-  if (!input.supplier.trim() || !input.documentNumber.trim() || !cleanLines.length) return null;
-  const total = cleanLines.reduce((sum, line) => sum + line.subtotal, 0) + Math.max(input.shippingCost, 0);
-  const netTotal = cleanLines.reduce((sum, line) => sum + (line.netSubtotal ?? line.subtotal), 0) + Math.max(input.shippingCost, 0);
-  const vatTotal = cleanLines.reduce((sum, line) => sum + (line.vatSubtotal ?? 0), 0);
+  if (!input.supplier.trim() || !input.documentNumber.trim() || !input.lines.length || input.lines.some((line) => !Number.isInteger(line.quantity) || line.quantity < 1 || !Number.isFinite(line.unitCost) || line.unitCost < 0)) return null;
+  const { total, netTotal, vatTotal, valid } = calculatePurchaseTotals(input);
+  if (!valid) return null;
+  const createdAt = existing && input.purchaseDate === toDateTimeInput(existing.createdAt).slice(0, 10)
+    ? existing.createdAt
+    : purchaseDateToIso(input.purchaseDate, existing?.createdAt);
   return {
     id: existing?.id ?? `local_purchase_${crypto.randomUUID()}`,
     number: existing?.number ?? nextNumber("COM", useStore.getState().purchaseReceipts.length),
     documentType: input.documentType,
     documentNumber: input.documentNumber.trim(),
     supplier: input.supplier.trim(),
-    lines: cleanLines,
-    shippingCost: money(Math.max(input.shippingCost, 0)),
+    lines: input.lines,
+    shippingCost: money(input.shippingCost),
     shippingNote: input.shippingNote.trim(),
-    netTotal: money(netTotal),
-    vatTotal: money(vatTotal),
-    total: money(total),
-    createdAt: purchaseDateToIso(input.purchaseDate, existing?.createdAt),
+    ...(input.discountAmount ? { discountAmount: input.discountAmount, discountReason: input.discountReason?.trim() || undefined } : {}),
+    ...(input.totalAdjustment ? { totalAdjustment: input.totalAdjustment } : {}),
+    netTotal,
+    vatTotal,
+    total,
+    createdAt,
     deletedAt: existing?.deletedAt,
     deletedBy: existing?.deletedBy,
     syncStatus: "pendiente"
@@ -563,6 +568,7 @@ function purchaseExpenseNote(receipt: PurchaseReceipt) {
 }
 
 function isExpenseForPurchase(expense: Expense, receipt: PurchaseReceipt) {
+  if (expense.purchaseReceiptId) return expense.purchaseReceiptId === receipt.id;
   return expense.category === "Reposicion" && expense.vendor === receipt.supplier && expense.createdAt === receipt.createdAt;
 }
 
@@ -1501,6 +1507,7 @@ export const useStore = create<AppState>((set, get) => ({
     return true;
   },
   addPurchaseReceipt: (input) => {
+    if (!get().operationsLoaded) return null;
     const receipt = makePurchaseReceiptFromInput(input);
     if (!receipt) return null;
     const paymentDrafts = (input.payments ?? []).filter((payment) => payment.amount > 0);
@@ -1511,6 +1518,7 @@ export const useStore = create<AppState>((set, get) => ({
     const expense: Expense = {
       id: `local_exp_${crypto.randomUUID()}`,
       category: "Reposicion",
+      purchaseReceiptId: receipt.id,
       amount: receipt.total,
       vendor: receipt.supplier,
       note: purchaseExpenseNote(receipt),
@@ -1569,13 +1577,21 @@ export const useStore = create<AppState>((set, get) => ({
     return receipt;
   },
   updatePurchaseReceipt: (id, input, requestedBy) => {
-    if (!canManageOperationalRecords(requestedBy)) return false;
-    const current = get().purchaseReceipts.find((receipt) => receipt.id === id && !receipt.deletedAt);
+    const { activeRole, operationsLoaded, purchaseReceipts, supplierPayments, expenses, products } = get();
+    if (requestedBy !== activeRole || !canManageOperationalRecords(activeRole) || !operationsLoaded) return false;
+    const current = purchaseReceipts.find((receipt) => receipt.id === id && !receipt.deletedAt);
     if (!current) return false;
     const updated = makePurchaseReceiptFromInput(input, current);
     if (!updated) return false;
+    if (updated.supplier !== current.supplier && supplierPayments.some((payment) => payment.receiptId === id)) return false;
+    const linkedExpenses = expenses.filter((expense) => expense.purchaseReceiptId === id);
+    const matchingExpenses = linkedExpenses.length ? linkedExpenses : expenses.filter((expense) =>
+      !expense.purchaseReceiptId && !expense.deletedAt && isExpenseForPurchase(expense, current) && expense.note === purchaseExpenseNote(current) && expense.amount === current.total
+    );
+    if (matchingExpenses.length > 1) return false;
+    const linkedExpense = matchingExpenses[0];
     const deltas = purchaseLineDeltas(current.lines, updated.lines);
-    if (!canApplyPurchaseDeltas(get().products, deltas)) return false;
+    if (!canApplyPurchaseDeltas(products, deltas)) return false;
     const entry = makeOperationAuditEntry({
       entityType: "compra",
       entityId: current.id,
@@ -1593,8 +1609,8 @@ export const useStore = create<AppState>((set, get) => ({
     set((state) => ({
       purchaseReceipts: state.purchaseReceipts.map((receipt) => (receipt.id === id ? updated : receipt)),
       expenses: state.expenses.map((expense) =>
-        isExpenseForPurchase(expense, current)
-          ? { ...expense, amount: updated.total, vendor: updated.supplier, note: purchaseExpenseNote(updated), createdAt: updated.createdAt, syncStatus: "pendiente" }
+        expense.id === linkedExpense?.id && !expense.deletedAt
+          ? { ...expense, purchaseReceiptId: id, amount: updated.total, vendor: updated.supplier, note: purchaseExpenseNote(updated), createdAt: updated.createdAt, syncStatus: "pendiente" }
           : expense
       ),
       movements: [...stockMovementsForPurchaseDelta(deltas, `Correccion ${current.number}`), ...state.movements],

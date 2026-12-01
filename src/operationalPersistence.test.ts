@@ -109,4 +109,40 @@ describe("durable operational persistence", () => {
     expect(window.localStorage.getItem(outboxKey("owner-fixture"))).not.toBeNull();
     expect(remote.capitalEntries[0].amount).toBe(20);
   });
+
+  it("persists receipt adjustments and leaves a simultaneous edit to the same receipt for review", async () => {
+    await store.useStore.getState().initializeCatalog();
+    const input = {
+      documentType: "factura_a" as const, documentNumber: "A-101", purchaseDate: "2026-01-01", supplier: "Fixture", shippingCost: 10, shippingNote: "",
+      lines: [{ productId: "product-1", variantId: "variant-1", name: "Fixture", sku: "P-1", quantity: 1, unitCost: 121, vatRate: 21, subtotal: 118.58, netSubtotal: 98, vatSubtotal: 20.58, discountAmount: 2.42 }],
+      discountAmount: 12.1, discountReason: "Bonificación", totalAdjustment: 2.42
+    };
+    const receipt = store.useStore.getState().addPurchaseReceipt(input)!;
+    expect(await store.flushOperationalState()).toBe(true);
+    expect(remote.purchaseReceipts[0]).toMatchObject({ id: receipt.id, total: 118.9, netTotal: 100, vatTotal: 18.9, discountReason: "Bonificación", lines: [{ discountAmount: 2.42 }] });
+    expect(remote.products[0].variants[0].stock).toBe(11);
+
+    expect(store.useStore.getState().updatePurchaseReceipt(receipt.id, { ...input, discountReason: "Corrección local" }, "dueno")).toBe(true);
+    remote.purchaseReceipts[0].shippingNote = "Nota de otro equipo";
+    cloud.save.mockResolvedValueOnce({ ok: false, reason: "conflict" });
+    expect(await store.flushOperationalState()).toBe(false);
+    expect(store.useStore.getState().persistenceStatus).toBe("conflict");
+    expect(JSON.parse(window.localStorage.getItem(outboxKey("owner-fixture"))!).pending.purchaseReceipts[0].discountReason).toBe("Corrección local");
+    expect(remote.purchaseReceipts[0]).toMatchObject({ discountReason: "Bonificación", shippingNote: "Nota de otro equipo" });
+  });
+
+  it("corrects only the matching expense when an older receipt shares a supplier and date with another purchase", async () => {
+    await store.useStore.getState().initializeCatalog();
+    const input = {
+      documentType: "factura" as const, documentNumber: "101", purchaseDate: "2026-01-01", supplier: "Fixture", shippingCost: 0, shippingNote: "",
+      lines: [{ productId: "product-1", variantId: "variant-1", name: "Fixture", sku: "P-1", quantity: 1, unitCost: 100, subtotal: 100 }]
+    };
+    const receipt = store.useStore.getState().addPurchaseReceipt(input)!;
+    store.useStore.getState().addPurchaseReceipt({ ...input, documentNumber: "102" });
+    store.useStore.setState((state) => ({ expenses: state.expenses.map(({ purchaseReceiptId, ...legacyExpense }) => legacyExpense) }));
+    expect(store.useStore.getState().updatePurchaseReceipt(receipt.id, { ...input, discountAmount: 10 }, "dueno")).toBe(true);
+    const expenses = store.useStore.getState().expenses;
+    expect(expenses.find((expense) => expense.note === "factura 101")).toMatchObject({ amount: 90, purchaseReceiptId: receipt.id });
+    expect(expenses.find((expense) => expense.note === "factura 102")).toMatchObject({ amount: 100 });
+  });
 });
