@@ -7378,8 +7378,7 @@ textarea:focus-visible {
 
 @media (min-width: 1181px) {
   .sales-pos-page,
-  .stock-control-page,
-  .catalog-browser-page {
+  .stock-control-page {
     height: calc(100dvh - 104px);
     min-height: 0;
     overflow: hidden;
@@ -7415,8 +7414,7 @@ textarea:focus-visible {
   }
 
   .sales-pos-page .pos-product-table,
-  .stock-control-page .inventory-table,
-  .catalog-browser-page .catalog-results-scroll {
+  .stock-control-page .inventory-table {
     max-height: none;
   }
 
@@ -7430,10 +7428,37 @@ textarea:focus-visible {
   .stock-control-page .inventory-workspace {
     grid-template-rows: auto auto minmax(0, 1fr);
   }
+}
+
+@media (min-width: 1181px) and (min-height: 600px) {
+  .app-shell:has(> main > .catalog-browser-page) {
+    height: 100dvh;
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .app-shell:has(> main > .catalog-browser-page) > .sidebar {
+    overflow-y: auto;
+  }
+
+  .app-shell > main:has(> .catalog-browser-page) {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  .app-shell > main:has(> .catalog-browser-page) > :not(.catalog-browser-page) {
+    flex: none;
+  }
 
   .catalog-browser-page {
+    flex: 1;
+    min-height: 0;
     display: grid;
-    grid-template-rows: auto auto auto minmax(0, 1fr);
+    grid-template-rows: auto auto auto minmax(8rem, 1fr);
+  }
+
+  .catalog-browser-page .catalog-results-scroll {
+    max-height: none;
   }
 }
 

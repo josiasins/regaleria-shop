@@ -42,7 +42,7 @@ import { clsx } from "clsx";
 import { formatCalendarDate, toDateTimeInput as toDateTimeLocal } from "./dates";
 import { formatDistanceToNow } from "date-fns";
 import { es } from "date-fns/locale";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { analyzePurchaseWithOpenAi } from "./aiClient";
 import { isCloudCatalogEnabled, subscribeToCloudCatalog } from "./catalogCloud";
@@ -3594,6 +3594,11 @@ function Catalog({ editingProductId, onEditProduct, onBack }: { editingProductId
   const [categoryFilter, setCategoryFilter] = useState("todas");
   const [brandFilter, setBrandFilter] = useState("todas");
   const [webFilter, setWebFilter] = useState("todos");
+  const resultsRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (resultsRef.current) resultsRef.current.scrollTop = 0;
+  }, [query, categoryFilter, brandFilter, webFilter, viewMode]);
+
   const brands = useMemo(() => Array.from(new Set(products.map((product) => product.brand?.trim()).filter((brand): brand is string => Boolean(brand)))).sort(), [products]);
   const publishableProducts = products.filter((product) => product.publishable);
   const filteredProducts = products.filter((product) => {
@@ -3665,7 +3670,7 @@ function Catalog({ editingProductId, onEditProduct, onBack }: { editingProductId
           <option value="internos">Internos</option>
         </select>
       </div>
-      <div className="catalog-results-scroll" tabIndex={0} aria-label="Resultados desplazables del catalogo">
+      <div ref={resultsRef} className="catalog-results-scroll" tabIndex={0} aria-label="Resultados desplazables del catalogo">
         <div className={clsx("catalog-grid", viewMode === "list" && "list-view")}>
           {filteredProducts.map((product) => (
             <ProductCard key={product.id} product={product} onEdit={() => onEditProduct(product.id)} viewMode={viewMode} />
