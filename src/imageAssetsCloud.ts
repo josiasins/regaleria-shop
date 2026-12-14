@@ -28,7 +28,21 @@ export function loadImageAssets() {
   return assetPromise;
 }
 
-export async function requestImageOptimization(sourceUrl: string) {
+// Coalesce duplicate uploads and serialize background jobs on this device.
+let tail = Promise.resolve();
+const pending = new Map<string, Promise<unknown>>();
+
+export function requestImageOptimization(sourceUrl: string) {
+  const existing = pending.get(sourceUrl);
+  if (existing) return existing;
+  const job = tail.then(() => optimize(sourceUrl)).catch(() => null)
+    .finally(() => pending.delete(sourceUrl));
+  pending.set(sourceUrl, job);
+  tail = job.then(() => undefined);
+  return job;
+}
+
+async function optimize(sourceUrl: string) {
   if (!supabase || !sourceUrl) return null;
   const { data } = await supabase.auth.getSession();
   const accessToken = data.session?.access_token;
@@ -37,6 +51,7 @@ export async function requestImageOptimization(sourceUrl: string) {
   if (!apiBaseUrl) return null;
   const response = await fetch(`${apiBaseUrl}/api/images/optimize`, {
     method: "POST",
+    signal: AbortSignal.timeout(180000),
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${accessToken}`

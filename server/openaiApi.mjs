@@ -1,3 +1,5 @@
+import { photoJob } from "./photoQueue.mjs";
+import { readImage, compressGenerated } from "./photo.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import OpenAI, { toFile } from "openai";
@@ -67,7 +69,7 @@ function sendApiError(res, error, fallbackMessage) {
 
 function createClient() {
   if (!process.env.OPENAI_API_KEY) return null;
-  return new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+  return new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: 150000, maxRetries: 0 });
 }
 
 function statusError(message, statusCode) {
@@ -139,18 +141,20 @@ function validateCatalogImageUrl(imageUrl, supabaseUrl) {
 }
 
 async function uploadGeneratedImage({ bytes, folder, filePrefix, authorization, url, anonKey }) {
-  const imagePath = `${slugify(folder)}/${slugify(filePrefix)}-${crypto.randomUUID()}.png`;
+  const compressed = await compressGenerated(bytes);
+  const imagePath = `${slugify(folder)}/${slugify(filePrefix)}-${crypto.randomUUID()}.${compressed.format}`;
   const encodedPath = imagePath.split("/").map(encodeURIComponent).join("/");
   const response = await fetch(`${url}/storage/v1/object/product-images/${encodedPath}`, {
     method: "POST",
+    signal: AbortSignal.timeout(30000),
     headers: {
       apikey: anonKey,
       Authorization: authorization,
-      "Content-Type": "image/png",
+      "Content-Type": `image/${compressed.format}`,
       "Cache-Control": "public, max-age=31536000",
       "x-upsert": "false"
     },
-    body: bytes
+    body: compressed.bytes
   });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
@@ -194,10 +198,11 @@ async function lifestyleReferenceFile(imageUrl, index) {
   }
 
   if (/^https?:\/\//i.test(imageUrl)) {
-    const response = await fetch(imageUrl);
+    const response = await fetch(imageUrl, { signal: AbortSignal.timeout(20000) });
     if (!response.ok) throw new Error(`No se pudo leer la imagen de referencia ${index + 1}.`);
     const contentType = response.headers.get("content-type") || "image/png";
-    return toFile(Buffer.from(await response.arrayBuffer()), `producto-${index + 1}.png`, { type: contentType });
+    const extension = contentType.startsWith("image/webp") ? "webp" : contentType.startsWith("image/jpeg") ? "jpg" : "png";
+    return toFile(await readImage(response), `producto-${index + 1}.${extension}`, { type: contentType });
   }
 
   const relativePath = decodeURIComponent(String(imageUrl).split("?")[0]).replace(/^\/+/, "");
@@ -221,7 +226,7 @@ async function saveGeneratedImage({ productName, variant, b64Json, remoteUrl }) 
   if (remoteUrl) {
     const response = await fetch(remoteUrl);
     if (!response.ok) throw new Error("No se pudo descargar la imagen generada");
-    const bytes = Buffer.from(await response.arrayBuffer());
+    const bytes = await readImage(response);
     await fs.writeFile(filePath, bytes);
     return `/generated/products/${fileName}`;
   }
@@ -285,8 +290,7 @@ function catalogImagePrompt(payload) {
   ].filter(Boolean).join(" ");
 }
 
-async function generateCatalogImage(payload, req) {
-  const access = await authorizeImageGeneration(req);
+async function generateCatalogImage(payload, access) {
   const client = createClient();
   if (!client) throw new Error("OPENAI_API_KEY no está configurada.");
   if (!payload.productId || !payload.productName) throw statusError("Falta identificar el producto.", 400);
@@ -306,9 +310,9 @@ async function generateCatalogImage(payload, req) {
   if (item?.b64_json) {
     bytes = Buffer.from(item.b64_json, "base64");
   } else if (item?.url) {
-    const imageResponse = await fetch(item.url);
+    const imageResponse = await fetch(item.url, { signal: AbortSignal.timeout(20000) });
     if (!imageResponse.ok) throw new Error("No se pudo descargar la imagen generada.");
-    bytes = Buffer.from(await imageResponse.arrayBuffer());
+    bytes = await readImage(imageResponse);
   }
   if (!bytes?.length) throw new Error("OpenAI no devolvió una imagen.");
   const imageUrl = await uploadGeneratedImage({
@@ -320,8 +324,7 @@ async function generateCatalogImage(payload, req) {
   return { imageUrl, model: catalogImageModel };
 }
 
-async function enrichProductContent(payload, req) {
-  await authorizeImageGeneration(req);
+async function enrichProductContent(payload) {
   const client = createClient();
   if (!client) throw statusError("OPENAI_API_KEY no está configurada.", 500);
   if (!payload.productId || !String(payload.productName || "").trim()) {
@@ -574,8 +577,7 @@ function lifestylePrompt(payload) {
   ].filter(Boolean).join(" ");
 }
 
-async function generateLifestyle(payload, req) {
-  const access = await authorizeImageGeneration(req);
+async function generateLifestyle(payload, access) {
   const products = Array.isArray(payload.products) ? payload.products.filter((product) => product?.imageUrl && product?.name).slice(0, 3) : [];
   if (products.length < 2) throw statusError("Elegí al menos dos productos con imagen.", 400);
   const client = createClient();
@@ -605,9 +607,9 @@ async function generateLifestyle(payload, req) {
   if (item?.b64_json) {
     bytes = Buffer.from(item.b64_json, "base64");
   } else if (item?.url) {
-    const imageResponse = await fetch(item.url);
+    const imageResponse = await fetch(item.url, { signal: AbortSignal.timeout(20000) });
     if (!imageResponse.ok) throw new Error("No se pudo descargar la imagen generada.");
-    bytes = Buffer.from(await imageResponse.arrayBuffer());
+    bytes = await readImage(imageResponse);
   }
   if (!bytes?.length) throw new Error("OpenAI no devolvió una imagen.");
   const imageUrl = await uploadGeneratedImage({
@@ -666,7 +668,12 @@ export async function handleCatalogImageRequest(req, res) {
     return sendJson(res, 403, { error: "Origen no autorizado." });
   }
   try {
-    sendJson(res, 200, await generateCatalogImage(await readJson(req), req));
+    const access = await authorizeImageGeneration(req);
+    const result = await photoJob("generateCatalogImage", async () => {
+      if (res.destroyed) throw statusError("Solicitud cancelada.", 499);
+      return generateCatalogImage(await readJson(req), access);
+    });
+    sendJson(res, 200, result);
   } catch (error) {
     sendApiError(res, error, "Error al generar la foto premium");
   }
@@ -684,7 +691,12 @@ export async function handleLifestyleImageRequest(req, res) {
     return sendJson(res, 403, { error: "Origen no autorizado." });
   }
   try {
-    sendJson(res, 200, await generateLifestyle(await readJson(req), req));
+    const access = await authorizeImageGeneration(req);
+    const result = await photoJob("generateLifestyle", async () => {
+      if (res.destroyed) throw statusError("Solicitud cancelada.", 499);
+      return generateLifestyle(await readJson(req), access);
+    });
+    sendJson(res, 200, result);
   } catch (error) {
     sendApiError(res, error, "Error al generar la composicion");
   }
@@ -702,7 +714,12 @@ export async function handleProductEnrichmentRequest(req, res) {
     return sendJson(res, 403, { error: "Origen no autorizado." });
   }
   try {
-    sendJson(res, 200, await enrichProductContent(await readJson(req), req));
+    await authorizeImageGeneration(req);
+    const result = await photoJob("enrichProductContent", async () => {
+      if (res.destroyed) throw statusError("Solicitud cancelada.", 499);
+      return enrichProductContent(await readJson(req));
+    });
+    sendJson(res, 200, result);
   } catch (error) {
     sendApiError(res, error, "Error al completar la ficha comercial");
   }

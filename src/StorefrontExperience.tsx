@@ -39,7 +39,7 @@ import { clsx } from "clsx";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { loadPublicCatalogSnapshot } from "./catalogCloud";
 import { uploadStorefrontImage } from "./fileStorage";
-import { requestImageOptimization } from "./imageAssetsCloud";
+import { loadImageAssets, requestImageOptimization } from "./imageAssetsCloud";
 import { formatMoney } from "./receipt";
 import { StorefrontImage } from "./StorefrontImage";
 import {
@@ -1213,10 +1213,17 @@ export function StorefrontStudio() {
       return;
     }
     setIsOptimizingImages(true);
-    let completed = 0;
+    const ready = await loadImageAssets().catch(() => new Map());
+    const missing = sourceUrls.filter(url => !ready.get(url)?.length);
+    let completed = sourceUrls.length - missing.length;
     let failed = 0;
-    setOptimizationStatus(`Preparando 0 de ${sourceUrls.length} imágenes...`);
-    for (const sourceUrl of sourceUrls) {
+    if (!missing.length) {
+      setOptimizationStatus("Todas las imágenes ya están optimizadas.");
+      setIsOptimizingImages(false);
+      return;
+    }
+    setOptimizationStatus(`Preparadas ${completed} de ${sourceUrls.length} imágenes...`);
+    for (const sourceUrl of missing) {
       try {
         const result = await requestImageOptimization(sourceUrl);
         if (result) completed += 1;

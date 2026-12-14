@@ -1,8 +1,6 @@
+import { photoJob } from "./photoQueue.mjs";
 import crypto from "node:crypto";
-import sharp from "sharp";
-
-const widths = [320, 640, 1280, 1920];
-const maxSourceBytes = 15 * 1024 * 1024;
+import { readImage, makeVariants } from "./photo.mjs";
 
 function sendJson(res, status, payload) {
   res.statusCode = status;
@@ -45,10 +43,11 @@ async function authorize(req) {
   if (!authorization.startsWith("Bearer ")) throw Object.assign(new Error("Sesión no autorizada."), { statusCode: 401 });
   const { url, anonKey } = config();
   const headers = { apikey: anonKey, Authorization: authorization };
-  const userResponse = await fetch(`${url}/auth/v1/user`, { headers });
+  const userResponse = await fetch(`${url}/auth/v1/user`, { headers, signal: AbortSignal.timeout(20000) });
   if (!userResponse.ok) throw Object.assign(new Error("Tu sesión venció. Volvé a ingresar."), { statusCode: 401 });
   const roleResponse = await fetch(`${url}/rest/v1/rpc/current_app_role`, {
     method: "POST",
+    signal: AbortSignal.timeout(20000),
     headers: { ...headers, "Content-Type": "application/json" },
     body: "{}"
   });
@@ -74,10 +73,11 @@ function validateSource(sourceUrl, supabaseUrl) {
 }
 
 async function uploadVariant({ bytes, width, hash, url, anonKey, authorization }) {
-  const objectPath = `optimized/${hash}/${width}.webp`;
+  const objectPath = `optimized/v2/${hash}/${width}.webp`;
   const encodedPath = objectPath.split("/").map(encodeURIComponent).join("/");
   const response = await fetch(`${url}/storage/v1/object/product-images/${encodedPath}`, {
     method: "POST",
+    signal: AbortSignal.timeout(20000),
     headers: {
       apikey: anonKey,
       Authorization: authorization,
@@ -108,48 +108,49 @@ export async function handleImageOptimizationRequest(req, res) {
 
   try {
     const credentials = await authorize(req);
-    const payload = await readJson(req);
-    const source = validateSource(payload.sourceUrl, credentials.url);
-    const response = await fetch(source, { signal: AbortSignal.timeout(20_000) });
-    if (!response.ok) throw Object.assign(new Error("No se pudo leer la imagen original."), { statusCode: 400 });
-    const contentType = response.headers.get("content-type") || "";
-    if (!contentType.startsWith("image/")) throw Object.assign(new Error("El archivo no es una imagen."), { statusCode: 400 });
-    const original = Buffer.from(await response.arrayBuffer());
-    if (original.byteLength > maxSourceBytes) throw Object.assign(new Error("La imagen supera 15 MB."), { statusCode: 400 });
-    const hash = crypto.createHash("sha256").update(original).digest("hex").slice(0, 24);
-    const base = sharp(original, { failOn: "warning" }).rotate();
-    const variants = [];
-    for (const width of widths) {
-      const optimized = await base
-        .clone()
-        .resize({ width, fit: "inside", withoutEnlargement: true })
-        .webp({ quality: width <= 640 ? 80 : 84, effort: 5, smartSubsample: true })
-        .toBuffer();
-      variants.push(await uploadVariant({ bytes: optimized, width, hash, ...credentials }));
-    }
-
-    const saveResponse = await fetch(`${credentials.url}/rest/v1/rpc/save_image_asset`, {
-      method: "POST",
-      headers: {
-        apikey: credentials.anonKey,
-        Authorization: credentials.authorization,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        source_url: String(source),
-        source_hash: hash,
-        source_bytes: original.byteLength,
-        generated_variants: variants
-      })
+    const result = await photoJob("optimize", async () => {
+      if (res.destroyed) throw Object.assign(new Error("Solicitud cancelada."), { statusCode: 499 });
+      return optimize(req, credentials);
     });
-    if (!saveResponse.ok) {
-      const body = await saveResponse.json().catch(() => ({}));
-      throw Object.assign(new Error(body.message || "No se pudo registrar la optimización."), { statusCode: saveResponse.status });
-    }
-    return sendJson(res, 200, { sourceUrl: String(source), originalBytes: original.byteLength, variants });
+    return sendJson(res, 200, result);
   } catch (error) {
     return sendJson(res, Number(error?.statusCode || 500), {
       error: error instanceof Error ? error.message : "No se pudo optimizar la imagen."
     });
   }
+}
+
+async function optimize(req, credentials) {
+  const payload = await readJson(req);
+  const source = validateSource(payload.sourceUrl, credentials.url);
+  const response = await fetch(source, { signal: AbortSignal.timeout(20_000) });
+  if (!response.ok) throw Object.assign(new Error("No se pudo leer la imagen original."), { statusCode: 400 });
+  const contentType = response.headers.get("content-type") || "";
+  if (!contentType.startsWith("image/")) throw Object.assign(new Error("El archivo no es una imagen."), { statusCode: 400 });
+  const original = await readImage(response);
+  const hash = crypto.createHash("sha256").update(original).digest("hex").slice(0, 24);
+  const variants = await makeVariants(original, source, (bytes, width) =>
+    uploadVariant({ bytes, width, hash, ...credentials })
+  );
+
+  const saveResponse = await fetch(`${credentials.url}/rest/v1/rpc/save_image_asset`, {
+    method: "POST",
+    signal: AbortSignal.timeout(20000),
+    headers: {
+      apikey: credentials.anonKey,
+      Authorization: credentials.authorization,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      source_url: String(source),
+      source_hash: hash,
+      source_bytes: original.byteLength,
+      generated_variants: variants
+    })
+  });
+  if (!saveResponse.ok) {
+    const body = await saveResponse.json().catch(() => ({}));
+    throw Object.assign(new Error(body.message || "No se pudo registrar la optimización."), { statusCode: saveResponse.status });
+  }
+  return { sourceUrl: String(source), originalBytes: original.byteLength, variants };
 }

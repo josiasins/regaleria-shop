@@ -1,3 +1,4 @@
+import { preparePhoto } from "./preparePhoto";
 import { supabase } from "./supabaseClient";
 import { requestImageOptimization } from "./imageAssetsCloud";
 
@@ -43,6 +44,7 @@ export async function uploadProductImage(productId: string, productName: string,
     throw new Error("La imagen supera los 8 MB. Reduce su tamaño e intenta nuevamente.");
   }
 
+  file = await preparePhoto(file);
   const extension = file.type === "image/png" ? "png" : file.type === "image/webp" ? "webp" : "jpg";
   const path = `${safeFilePart(productId)}/${safeFilePart(productName)}-${crypto.randomUUID()}.${extension}`;
   await uploadBusinessFile("product-images", path, file);
@@ -59,6 +61,7 @@ export async function uploadStorefrontImage(slot: string, file: File) {
     throw new Error("La imagen supera los 8 MB. Reduce su tamaño e intenta nuevamente.");
   }
 
+  file = await preparePhoto(file);
   const extension = file.type === "image/png" ? "png" : file.type === "image/webp" ? "webp" : "jpg";
   const path = `storefront/${safeFilePart(slot)}-${crypto.randomUUID()}.${extension}`;
   await uploadBusinessFile("product-images", path, file);
