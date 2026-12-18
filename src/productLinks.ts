@@ -1,12 +1,17 @@
 import type { Product } from "./types";
 
+import { uniqueSlug } from "./productPaths.mjs";
+
+const paths: Record<string,string> = JSON.parse(document.getElementById("shop-paths")?.textContent || "{}");
+const ids = new Map(Object.entries(paths).map(([id, slug]) => [slug, id]));
+
 export function productLink(product: Product) {
-  const slug = (product.slug || product.name).normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 80).replace(/^-|-$/g, "") || "regalo";
-  return "/?producto=" + slug + "~" + encodeURIComponent(product.id);
+  return "/productos/" + (paths[product.id] || uniqueSlug(product)) + "/";
 }
 
-export function currentProductId() {
+export function currentProductId(products: Product[] = []) {
+  const slug = location.pathname.match(/^\/productos\/([^/]+)\/?$/)?.[1];
+  if (slug) return ids.get(slug) ?? products.find(p => uniqueSlug(p) === slug)?.id ?? "";
   const value = new URLSearchParams(location.search).get("producto");
   return value === null ? null : value.slice(value.indexOf("~") + 1);
 }

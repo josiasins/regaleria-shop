@@ -808,22 +808,22 @@ describe("Regaleria app", () => {
       const url = new URL(tile.href);
       const name = tile.getAttribute("aria-label")!.slice(4);
       expect(url.origin).toBe("https://regaleriashop.com");
-      expect([...url.searchParams.keys()]).toEqual(["producto"]);
+      expect(url.pathname).toMatch(/^\/productos\/[a-z0-9-]+\/$/);
       await user.click(tile);
-      expect(location.search).toContain("producto=");
+      expect(location.pathname).toBe(url.pathname);
       expect(screen.getByRole("heading", { level: 1, name })).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: "Copiar enlace" }));
       expect(await navigator.clipboard.readText()).toBe(url.href);
       history.back();
-      await waitFor(() => expect(location.search).not.toContain("producto="));
+      await waitFor(() => expect(location.pathname).toBe("/"));
       history.forward();
       await waitFor(() => expect(screen.getByRole("heading", { level: 1, name })).toBeInTheDocument());
       view.unmount();
-      history.replaceState({}, "", url.search.replace(/producto=[^~]+~/, "producto=nombre-anterior~") + "&preview=public");
+      history.replaceState({}, "", url.pathname + "?preview=public");
       render(<App />);
       expect(screen.getByRole("heading", { level: 1, name })).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: /^Carrito,/ }));
-      expect(location.search).not.toContain("producto=");
+      expect(location.pathname).toBe("/");
     } finally {
       scroll.mockRestore();
     }

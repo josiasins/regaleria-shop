@@ -5,6 +5,8 @@ on:
     branches:
       - main
   workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
 
 permissions:
   contents: read
@@ -17,6 +19,8 @@ concurrency:
 
 jobs:
   build:
+    outputs:
+      skip: ${{ steps.shop.outputs.skip }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -28,40 +32,51 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Test application and persistence
-        run: npm test
-
-      - name: Install PostgreSQL for isolated tests
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y postgresql-16
-
-      - name: Test database integrity
-        run: npm run test:db
-
-      - name: Check dependency security
-        run: npm audit
-
-      - name: Build
-        run: npm run build
-        env:
+      - name: Check public catalog for scheduled updates
+        id: shop
+        if: github.event_name == 'schedule'
+        run: node scripts/checkCatalog.mjs
+        env: &catalog_env
           VITE_SUPABASE_URL: https://nxfdxhixvgogxjenrfhr.supabase.co
           VITE_SUPABASE_ANON_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im54ZmR4aGl4dmdvZ3hqZW5yZmhyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA2NTMyODYsImV4cCI6MjA5NjIyOTI4Nn0.6hz-tg7lHFoOuWwu9cWee-e1iy-AiEQmU8bmH11BAxs
           VITE_PUBLIC_DOMAIN: regaleriashop.com
           VITE_INTERNAL_DOMAIN: sistema.regaleriashop.com
 
-      - name: Add SPA fallback
-        run: cp dist/index.html dist/404.html
+      - name: Install dependencies
+        if: steps.shop.outputs.skip != 'true'
+        run: npm ci
+
+      - name: Test application and persistence
+        if: steps.shop.outputs.skip != 'true'
+        run: npm test
+
+      - name: Install PostgreSQL for isolated tests
+        if: steps.shop.outputs.skip != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-16
+
+      - name: Test database integrity
+        if: steps.shop.outputs.skip != 'true'
+        run: npm run test:db
+
+      - name: Check dependency security
+        if: steps.shop.outputs.skip != 'true'
+        run: npm audit
+
+      - name: Build storefront and generate public product pages
+        if: steps.shop.outputs.skip != 'true'
+        run: npm run build && node scripts/generateProducts.mjs
+        env: *catalog_env
 
       - name: Upload artifact
+        if: steps.shop.outputs.skip != 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: dist
 
   deploy:
+    if: needs.build.outputs.skip != 'true'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

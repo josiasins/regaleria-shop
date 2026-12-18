@@ -471,10 +471,10 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
   const settings = useStorefrontSettings(products, settingsOverride ?? studioPreviewSettings);
   const isEmbedded = embedded || studioPreview;
   const catalogStatus = useStore(state => state.catalogStatus);
-  const [storePage, changePage] = useState<StorePage>(() => !isEmbedded && currentProductId() !== null ? "catalog" : "home");
+  const [storePage, changePage] = useState<StorePage>(() => !isEmbedded && currentProductId(publishable) !== null ? "catalog" : "home");
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("Todos");
-  const [selectedProductId, setSelectedProductId] = useState<string | null>(() => isEmbedded ? null : currentProductId());
+  const [selectedProductId, setSelectedProductId] = useState<string | null>(() => isEmbedded ? null : currentProductId(publishable));
   const [cart, setCart] = useState<SaleLine[]>(() => isEmbedded ? [] : loadCart());
   const [customerName, setCustomerName] = useState("");
   const [customerEmail, setCustomerEmail] = useState("");
@@ -485,6 +485,11 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
   const [dedication, setDedication] = useState("");
   const [directToRecipient, setDirectToRecipient] = useState(false);
   const [message, setMessage] = useState("");
+  useEffect(() => {
+    if (!isEmbedded && selectedProductId === "" && publishable.length) {
+      setSelectedProductId(currentProductId(publishable));
+    }
+  }, [publishable, selectedProductId, isEmbedded]);
   const selectedProduct = publishable.find((product) => product.id === selectedProductId);
   const cartCount = cart.reduce((sum, line) => sum + line.quantity, 0);
   const visibleCategories = settings.categories.filter((item) => item.visible);
@@ -519,7 +524,7 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
   }, [cart, isEmbedded]);
 
   useEffect(() => {
-    if (isEmbedded) return;
+    if (isEmbedded || (selectedProductId !== null && catalogStatus === "cargando")) return;
     const title = selectedProduct
       ? selectedProduct.seoTitle || `${selectedProduct.name} | Regaleria Shop`
       : storePage === "cart"
@@ -528,12 +533,12 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
           ? `${category} | Regaleria Shop`
           : "Regaleria Shop | Regalos, deco y accesorios";
     document.title = title;
-  }, [category, isEmbedded, selectedProduct, storePage]);
+  }, [category, isEmbedded, selectedProduct, storePage, selectedProductId, catalogStatus]);
 
   useEffect(() => {
     if (isEmbedded) return;
     const restore = () => {
-      const id = currentProductId();
+      const id = currentProductId(publishable);
       const view = history.state?.shopView;
       changePage(id !== null ? "catalog" : view?.page ?? "home");
       setSelectedProductId(id);
@@ -543,12 +548,14 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
     };
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
-  }, [isEmbedded]);
+  }, [isEmbedded, publishable]);
 
   useEffect(() => {
-    if (isEmbedded) return;
+    if (isEmbedded || (selectedProductId !== null && catalogStatus === "cargando")) return;
     const canonical = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
     const url = publicLink(selectedProduct ? productLink(selectedProduct) : "/");
+    const schema = document.getElementById("product-schema");
+    if (schema && catalogStatus === "actualizado" && selectedProduct?.id !== schema.dataset.id) schema.remove();
     const previous = canonical?.href;
     if (canonical) canonical.href = url;
     const originals = new Map<HTMLMetaElement, string>();
@@ -566,7 +573,7 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
       if (canonical && previous) canonical.href = previous;
       originals.forEach((content, tag) => { tag.content = content; });
     };
-  }, [selectedProduct, isEmbedded, storePage, category]);
+  }, [selectedProduct, isEmbedded, storePage, category, catalogStatus, selectedProductId]);
 
   const setStorePage = (page: StorePage, product?: Product) => {
     if (!isEmbedded && (product || selectedProductId !== null)) {
