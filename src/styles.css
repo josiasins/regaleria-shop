@@ -793,8 +793,20 @@
   padding-bottom: 72px;
 }
 
-.sf-detail > .sf-text-button {
+.sf-product-title, .sf-product-photo { text-decoration: none; }
+.sf-product-title { color: inherit; }
+.sf-product-title:hover { text-decoration: underline; }
+.sf-detail-links {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
   grid-column: 1 / -1;
+}
+.sf-detail-links button { min-height: 44px; }
+.sf-detail-links input {
+  flex-basis: 100%;
+  min-width: 0;
 }
 
 .sf-text-button {

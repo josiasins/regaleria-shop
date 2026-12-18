@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -796,6 +796,46 @@ describe("Regaleria app", () => {
     expect(await screen.findByText("Cliente transferencia")).toBeInTheDocument();
     await user.click(screen.getAllByRole("button", { name: /Confirmar/i })[0]);
     expect(screen.getAllByText(/confirmado/i).length).toBeGreaterThan(0);
+  });
+
+  it("opens public product links, copies a clean URL, restores navigation and reloads by ID", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({}, "", "/?preview=public&utm_source=test");
+    const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    try {
+      const view = render(<App />);
+      const tile = screen.getAllByRole("link", { name: /^Ver / })[0] as HTMLAnchorElement;
+      const url = new URL(tile.href);
+      const name = tile.getAttribute("aria-label")!.slice(4);
+      expect(url.origin).toBe("https://regaleriashop.com");
+      expect([...url.searchParams.keys()]).toEqual(["producto"]);
+      await user.click(tile);
+      expect(location.search).toContain("producto=");
+      expect(screen.getByRole("heading", { level: 1, name })).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Copiar enlace" }));
+      expect(await navigator.clipboard.readText()).toBe(url.href);
+      history.back();
+      await waitFor(() => expect(location.search).not.toContain("producto="));
+      history.forward();
+      await waitFor(() => expect(screen.getByRole("heading", { level: 1, name })).toBeInTheDocument());
+      view.unmount();
+      history.replaceState({}, "", url.search.replace(/producto=[^~]+~/, "producto=nombre-anterior~") + "&preview=public");
+      render(<App />);
+      expect(screen.getByRole("heading", { level: 1, name })).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /^Carrito,/ }));
+      expect(location.search).not.toContain("producto=");
+    } finally {
+      scroll.mockRestore();
+    }
+  });
+
+  it("does not show a private product from a copied link", () => {
+    const product = useStore.getState().products[0];
+    useStore.setState({ products: [{ ...product, publishable: false }], catalogStatus: "actualizado" });
+    history.replaceState({}, "", "/?preview=public&producto=oculto~" + encodeURIComponent(product.id));
+    render(<App />);
+    expect(screen.getByRole("heading", { name: "Este producto ya no está disponible" })).toBeInTheDocument();
+    expect(screen.queryByText(product.name)).not.toBeInTheDocument();
   });
 
   it("can create an online order from the public shop", async () => {

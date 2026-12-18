@@ -17,6 +17,7 @@ import {
   Gift,
   Image,
   ImagesSquare,
+  LinkSimple,
   ListMagnifyingGlass,
   MagnifyingGlass,
   Minus,
@@ -37,6 +38,7 @@ import {
 } from "@phosphor-icons/react";
 import { clsx } from "clsx";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { currentProductId, localRoute, productLink, publicLink } from "./productLinks";
 import { loadPublicCatalogSnapshot } from "./catalogCloud";
 import { uploadStorefrontImage } from "./fileStorage";
 import { loadImageAssets, requestImageOptimization } from "./imageAssetsCloud";
@@ -187,6 +189,12 @@ function BrandLockup() {
 }
 
 function ProductTile({ product, onOpen, onAdd }: { product: Product; onOpen: () => void; onAdd: () => void }) {
+  const href = publicLink(productLink(product));
+  const follow = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.button !== 0) return;
+    event.preventDefault();
+    onOpen();
+  };
   const available = firstAvailableVariant(product);
   const prices = product.variants.map(publicPrice).filter(Number.isFinite);
   const price = prices.length ? Math.min(...prices) : 0;
@@ -202,13 +210,13 @@ function ProductTile({ product, onOpen, onAdd }: { product: Product; onOpen: () 
           : "";
   return (
     <article className="sf-product-card">
-      <button className="sf-product-photo" onClick={onOpen} aria-label={`Ver ${product.name}`}>
+      <a href={href} className="sf-product-photo" onClick={follow} aria-label={`Ver ${product.name}`}>
         {product.imageUrl ? <StorefrontImage src={product.imageUrl} alt={`${product.name}, ${product.category}`} sizes="(max-width: 680px) 50vw, (max-width: 900px) 33vw, 25vw" /> : <Package size={34} />}
         {badge ? <span>{badge}</span> : !available ? <span className="sold-out">Sin stock</span> : null}
-      </button>
+      </a>
       <div className="sf-product-copy">
         <small>{product.category}</small>
-        <button className="sf-product-title" onClick={onOpen}>{product.name}</button>
+        <a href={href} className="sf-product-title" onClick={follow}>{product.name}</a>
         <strong>{formatMoney(price)}</strong>
         <button className="sf-add-button" onClick={onAdd} disabled={!available}>
           <Plus size={17} weight="bold" /> Agregar
@@ -261,6 +269,21 @@ function ProductDetail({
   onAddProduct: (product: Product) => void;
   onAddBundle: (bundle: StorefrontBundle) => void;
 }) {
+  const [copyState, setCopyState] = useState<"ready" | "copied" | "manual">("ready");
+  const url = publicLink(productLink(product));
+  const copyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopyState("copied");
+    } catch {
+      setCopyState("manual");
+    }
+  };
+  useEffect(() => {
+    if (copyState !== "copied") return;
+    const timer = window.setTimeout(() => setCopyState("ready"), 2500);
+    return () => window.clearTimeout(timer);
+  }, [copyState]);
   const gallery = (product.imageUrls?.length ? product.imageUrls : [product.imageUrl]).filter(Boolean);
   const [imageUrl, setImageUrl] = useState(gallery[0] ?? "");
   const [variantId, setVariantId] = useState(firstAvailableVariant(product)?.id ?? product.variants[0]?.id ?? "");
@@ -280,7 +303,14 @@ function ProductDetail({
 
   return (
     <main className="sf-detail">
-      <button className="sf-text-button" onClick={onBack}><ArrowLeft size={18} /> Volver</button>
+      <div className="sf-detail-links">
+        <button className="sf-text-button" onClick={onBack}><ArrowLeft size={18} /> Volver</button>
+        <button className="sf-text-button" onClick={copyLink} aria-live="polite">
+          {copyState === "copied" ? <Check size={18} /> : <LinkSimple size={18} />}
+          {copyState === "copied" ? "Enlace copiado" : "Copiar enlace"}
+        </button>
+        {copyState === "manual" && <input aria-label="Enlace del producto" readOnly value={url} autoFocus onFocus={e => e.target.select()} />}
+      </div>
       <section className="sf-detail-gallery">
         <div className="sf-detail-main">
           {imageUrl ? <StorefrontImage src={imageUrl} alt={product.name} sizes="(max-width: 900px) 100vw, 55vw" eager /> : <Package size={44} />}
@@ -440,10 +470,11 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
   const publishable = useMemo(() => products.filter((product) => product.publishable), [products]);
   const settings = useStorefrontSettings(products, settingsOverride ?? studioPreviewSettings);
   const isEmbedded = embedded || studioPreview;
-  const [storePage, setStorePage] = useState<StorePage>("home");
+  const catalogStatus = useStore(state => state.catalogStatus);
+  const [storePage, changePage] = useState<StorePage>(() => !isEmbedded && currentProductId() !== null ? "catalog" : "home");
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("Todos");
-  const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  const [selectedProductId, setSelectedProductId] = useState<string | null>(() => isEmbedded ? null : currentProductId());
   const [cart, setCart] = useState<SaleLine[]>(() => isEmbedded ? [] : loadCart());
   const [customerName, setCustomerName] = useState("");
   const [customerEmail, setCustomerEmail] = useState("");
@@ -499,9 +530,56 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
     document.title = title;
   }, [category, isEmbedded, selectedProduct, storePage]);
 
+  useEffect(() => {
+    if (isEmbedded) return;
+    const restore = () => {
+      const id = currentProductId();
+      const view = history.state?.shopView;
+      changePage(id !== null ? "catalog" : view?.page ?? "home");
+      setSelectedProductId(id);
+      setCategory(view?.category ?? "Todos");
+      setQuery(view?.query ?? "");
+      if (view) requestAnimationFrame(() => window.scrollTo(0, view.y));
+    };
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, [isEmbedded]);
+
+  useEffect(() => {
+    if (isEmbedded) return;
+    const canonical = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    const url = publicLink(selectedProduct ? productLink(selectedProduct) : "/");
+    const previous = canonical?.href;
+    if (canonical) canonical.href = url;
+    const originals = new Map<HTMLMetaElement, string>();
+    for (const [selector, content] of [
+      ['meta[property="og:url"]', url],
+      ['meta[property="og:title"]', document.title],
+      ['meta[name="description"]', selectedProduct?.seoDescription || selectedProduct?.description],
+      ['meta[property="og:description"]', selectedProduct?.seoDescription || selectedProduct?.description]
+    ]) {
+      if (!selector || !content) continue;
+      const tag = document.querySelector<HTMLMetaElement>(selector);
+      if (tag) { originals.set(tag, tag.content); tag.content = content; }
+    }
+    return () => {
+      if (canonical && previous) canonical.href = previous;
+      originals.forEach((content, tag) => { tag.content = content; });
+    };
+  }, [selectedProduct, isEmbedded, storePage, category]);
+
+  const setStorePage = (page: StorePage, product?: Product) => {
+    if (!isEmbedded && (product || selectedProductId !== null)) {
+      const shopView = { page: storePage, category, query, y: window.scrollY };
+      history.replaceState({ ...history.state, shopView }, "");
+      history.pushState({ fromShop: true }, "", localRoute(product ? productLink(product) : "/"));
+    }
+    changePage(page);
+    setSelectedProductId(product?.id ?? null);
+  };
+
   const goHome = () => {
     setStorePage("home");
-    setSelectedProductId(null);
     setCategory("Todos");
     setQuery("");
   };
@@ -509,13 +587,12 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
   const openCatalog = (nextCategory = "Todos") => {
     setCategory(nextCategory);
     setStorePage("catalog");
-    setSelectedProductId(null);
     requestAnimationFrame(() => document.getElementById("sf-catalog")?.scrollIntoView({ behavior: "smooth", block: "start" }));
   };
 
   const openProduct = (productId: string) => {
-    setSelectedProductId(productId);
-    setStorePage("catalog");
+    const product = publishable.find(item => item.id === productId);
+    setStorePage("catalog", product);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
@@ -617,7 +694,6 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
             onChange={(event) => {
               setQuery(event.target.value);
               setStorePage("catalog");
-              setSelectedProductId(null);
             }}
             placeholder="Buscar productos, categorías o códigos"
           />
@@ -721,15 +797,22 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
         </main>
       ) : selectedProduct ? (
         <ProductDetail
+          key={selectedProduct.id}
           product={selectedProduct}
           products={publishable}
           settings={settings}
-          onBack={() => setSelectedProductId(null)}
+          onBack={() => !isEmbedded && history.state?.fromShop ? history.back() : openCatalog(category)}
           onOpen={openProduct}
           onAdd={(variant) => addToCart(selectedProduct, variant)}
           onAddProduct={addProductToCart}
           onAddBundle={addBundleToCart}
         />
+      ) : selectedProductId !== null ? (
+        <main className="sf-help-page" role="status">
+          <h1>{catalogStatus === "cargando" ? "Cargando producto…" : catalogStatus === "error" ? "No pudimos cargar el catálogo" : "Este producto ya no está disponible"}</h1>
+          {catalogStatus === "error" && <button className="sf-primary" onClick={() => location.reload()}>Reintentar</button>}
+          <button className="sf-text-button" onClick={() => openCatalog()}>Ver catálogo</button>
+        </main>
       ) : (
         <>
           {storePage === "home" && !query.trim() && (
