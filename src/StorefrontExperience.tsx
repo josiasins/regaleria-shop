@@ -43,6 +43,7 @@ import { loadPublicCatalogSnapshot } from "./catalogCloud";
 import { uploadStorefrontImage } from "./fileStorage";
 import { loadImageAssets, requestImageOptimization } from "./imageAssetsCloud";
 import { formatMoney } from "./receipt";
+import { categoryFeatures, homeFeatures, ShopShowcase } from "./ShopShowcase";
 import { StorefrontImage } from "./StorefrontImage";
 import {
   createDefaultStorefrontImagePositions,
@@ -474,6 +475,7 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
   const [storePage, changePage] = useState<StorePage>(() => !isEmbedded && currentProductId(publishable) !== null ? "catalog" : "home");
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("Todos");
+  const [expandedCategories, setExpandedCategories] = useState(false);
   const [selectedProductId, setSelectedProductId] = useState<string | null>(() => isEmbedded ? null : currentProductId(publishable));
   const [cart, setCart] = useState<SaleLine[]>(() => isEmbedded ? [] : loadCart());
   const [customerName, setCustomerName] = useState("");
@@ -492,12 +494,16 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
   }, [publishable, selectedProductId, isEmbedded]);
   const selectedProduct = publishable.find((product) => product.id === selectedProductId);
   const cartCount = cart.reduce((sum, line) => sum + line.quantity, 0);
-  const visibleCategories = settings.categories.filter((item) => item.visible);
+  const visibleCategories = settings.categories.filter((item) => item.visible).map(item => ({
+    ...item,
+    title: ({ "Marroquineria": "Marroquinería", "Sin categoria": "Otros", Libreria: "Librería",
+      "NIños": "Niños", Perfumeria: "Perfumería", OFERTAS: "Ofertas" } as Record<string, string>)[item.title] ?? item.title
+  }));
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const filteredProducts = publishable.filter((product) => {
     const matchesCategory = category === "Todos" || product.category === category;
     return matchesCategory && (!normalizedQuery || productSearchText(product).includes(normalizedQuery));
-  });
+  }).sort((a,b) => Number(!!firstAvailableVariant(b)) - Number(!!firstAvailableVariant(a)));
   const bundleDiscount = cartBundleDiscount(cart, settings.commerce.bundles);
   const giftWrapCost = giftWrap ? settings.commerce.giftWrapPrice : 0;
   const cartSubtotal = lineTotal(cart);
@@ -586,15 +592,17 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
   };
 
   const goHome = () => {
+    if (!isEmbedded) window.scrollTo({ top: 0, behavior: "instant" });
     setStorePage("home");
     setCategory("Todos");
     setQuery("");
   };
 
   const openCatalog = (nextCategory = "Todos") => {
+    setQuery("");
     setCategory(nextCategory);
     setStorePage("catalog");
-    requestAnimationFrame(() => document.getElementById("sf-catalog")?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    requestAnimationFrame(() => document.getElementById("sf-catalog")?.scrollIntoView?.({ behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" }));
   };
 
   const openProduct = (productId: string) => {
@@ -678,8 +686,6 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
     setMessage(`Pedido ${order.number} recibido. Te enviaremos la confirmación por correo.`);
   };
 
-  const heroImage = settings.hero.imageUrl || publishable.find((product) => product.id === settings.hero.productId)?.imageUrl;
-  const promoImage = settings.hero.promoImageUrl || publishable.find((product) => product.id === settings.hero.promoProductId)?.imageUrl;
   const lifestyleStyle = {
     "--sf-lifestyle-desktop-x": `${settings.lifestyle.imagePositions.desktop.x}%`,
     "--sf-lifestyle-desktop-y": `${settings.lifestyle.imagePositions.desktop.y}%`,
@@ -702,7 +708,7 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
               setQuery(event.target.value);
               setStorePage("catalog");
             }}
-            placeholder="Buscar productos, categorías o códigos"
+            aria-label="Buscar productos, categorías o códigos" placeholder="Buscar productos"
           />
         </label>
         <div className="sf-header-actions">
@@ -825,30 +831,19 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
           {storePage === "home" && !query.trim() && (
             <>
               <main className="sf-home">
-                <section className="sf-hero">
-                  <div className="sf-hero-copy">
-                    <span>{settings.hero.eyebrow}</span>
-                    <h1>{settings.hero.title}</h1>
-                    <p>{settings.hero.description}</p>
-                    <button className="sf-primary" onClick={() => openCatalog()}>{settings.hero.ctaLabel} <ArrowRight size={18} /></button>
-                  </div>
-                  <button className="sf-hero-media" aria-label="Ver producto destacado" onClick={() => settings.hero.productId ? openProduct(settings.hero.productId) : openCatalog()}>
-                    {heroImage ? <StorefrontImage src={heroImage} alt="Producto destacado de Regaleria Shop" sizes="(max-width: 680px) 100vw, 55vw" eager /> : <Package size={52} />}
-                  </button>
-                </section>
-                <button className="sf-promo" aria-label={`Ver ${settings.hero.promoTitle}`} onClick={() => settings.hero.promoProductId ? openProduct(settings.hero.promoProductId) : openCatalog()}>
-                  {promoImage ? <StorefrontImage src={promoImage} alt={settings.hero.promoTitle} className="sf-promo-image" sizes="(max-width: 900px) 42vw, 26vw" eager /> : <GiftFallback />}
-                  <div><strong>{settings.hero.promoTitle}</strong><span>{settings.hero.promoDescription}</span><b>{settings.hero.promoCtaLabel} <ArrowRight size={16} /></b></div>
-                </button>
+                <ShopShowcase home label="Destacados de la tienda" style={lifestyleStyle}
+                  features={homeFeatures(settings, publishable, openProduct, openCatalog)} />
               </main>
 
-              <section className="sf-category-section">
-                <header className="sf-section-heading"><div><h2>Categorías para inspirarte</h2><p>Empezá por el tipo de regalo que estás buscando.</p></div><button onClick={() => openCatalog()}>Ver todas <ArrowRight size={17} /></button></header>
-                <div className="sf-category-grid">
+              <section className="sf-category-section sf-quick">
+                <header className="sf-section-heading"><h2>Explorá por categoría</h2><button aria-controls="sf-categories" aria-expanded={expandedCategories} onClick={() => setExpandedCategories(!expandedCategories)}>
+                  {expandedCategories ? <>Ver menos <ArrowUp size={16} /></> : <>Ver todas <ArrowDown size={16} /></>}
+                </button></header>
+                <div id="sf-categories" className={clsx("sf-quick-list",expandedCategories && "expanded")}>
                   {visibleCategories.map((item) => (
-                    <button key={item.id} className="sf-category-card" onClick={() => openCatalog(item.category)}>
-                      <div><strong>{item.title}</strong><span>{item.description}</span><b>Explorar <ArrowRight size={15} /></b></div>
-                      {item.imageUrl ? <StorefrontImage src={item.imageUrl} alt="" sizes="(max-width: 680px) 40vw, 22vw" /> : <GiftFallback />}
+                    <button key={item.id} title={item.description} onClick={() => openCatalog(item.category)}>
+                      <span>{item.imageUrl ? <StorefrontImage src={item.imageUrl} alt="" sizes="108px" /> : <Gift size={24} />}</span>
+                      {item.title}
                     </button>
                   ))}
                 </div>
@@ -877,13 +872,6 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
                 );
               })}
 
-              {settings.lifestyle.visible && settings.lifestyle.imageUrl && (
-                <section className="sf-lifestyle" style={lifestyleStyle}>
-                  <StorefrontImage src={settings.lifestyle.imageUrl} alt="" sizes="100vw" />
-                  <div><h2>{settings.lifestyle.title}</h2><p>{settings.lifestyle.description}</p><button className="sf-primary" onClick={() => openCatalog()}>{settings.lifestyle.ctaLabel}</button></div>
-                </section>
-              )}
-
               <section className="sf-benefits">
                 <div><Truck size={25} /><strong>Entrega coordinada</strong><span>Retiro en el local o envío.</span></div>
                 <div><Check size={25} /><strong>Stock real</strong><span>Lo publicado está disponible.</span></div>
@@ -901,9 +889,12 @@ export function StorefrontShop({ settingsOverride, embedded = false }: { setting
           {(storePage === "catalog" || query.trim()) && (
             <main className="sf-catalog-page" id="sf-catalog">
               <header className="sf-page-heading">
-                <div><span>Catálogo</span><h1>{query.trim() ? `Resultados para “${query.trim()}”` : category === "Todos" ? "Todos los productos" : category}</h1></div>
+                <div><span>Catálogo</span><h1>{query.trim() ? `Resultados para “${query.trim()}”` : category === "Todos" ? "Todos los productos" : visibleCategories.find(item => item.category === category)?.title ?? category}</h1></div>
                 <strong>{filteredProducts.length} productos</strong>
               </header>
+              {category !== "Todos" && !query.trim() && (
+                <ShopShowcase key={category} label={`Destacados de ${category}`} features={categoryFeatures(filteredProducts, openProduct)} />
+              )}
               <div className="sf-catalog-filters">
                 <label><MagnifyingGlass size={18} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Buscar por nombre, descripción o código" /></label>
                 <select value={category} onChange={(event) => setCategory(event.target.value)}>
